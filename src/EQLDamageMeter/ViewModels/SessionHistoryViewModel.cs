@@ -867,13 +867,17 @@ public sealed class SessionLootItemRowViewModel
     public string Disposition { get; private init; } = string.Empty;
     public string ValueText { get; private init; } = string.Empty;
     public int Count { get; private init; }
+    public string Uses { get; private init; } = string.Empty;
     public string CountText => Count.ToString(CultureInfo.CurrentCulture);
+    public Visibility UsesVisibility =>
+        string.IsNullOrWhiteSpace(Uses) ? Visibility.Collapsed : Visibility.Visible;
 
     public static SessionLootItemRowViewModel From(SessionLootItem item) => new()
     {
         Name = item.Name,
         Disposition = item.Disposition,
         Count = item.Count,
+        Uses = ItemUseIndex.Summary(item.Name),
         ValueText = item.Disposition switch
         {
             "Sold" => SessionLootParser.FormatCopper(item.ValueCopper),

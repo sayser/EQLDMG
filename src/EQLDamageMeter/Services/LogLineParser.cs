@@ -49,16 +49,8 @@ public sealed class LogLineParser(string localPlayerName)
         @"^(?<target>.+?) has taken (?<amount>\d+) damage from your (?<ability>.+?)\." + Flags,
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    private static readonly Regex Thorns = new(
-        @"^(?<target>.+?) (?:is|are) pierced by (?:(?<self>YOUR)|(?<source>.+?)(?:'|`|\u2019)s) thorns for (?<amount>\d+) points? of non-melee damage[.!]" + Flags,
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-    private static readonly Regex Flames = new(
-        @"^(?<target>.+?) (?:is|are) burned by (?:(?<self>YOUR)|(?<source>.+?)(?:'|`|\u2019)s) flames for (?<amount>\d+) points? of non-melee damage[.!]" + Flags,
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
-
-    private static readonly Regex Frost = new(
-        @"^(?<target>.+?) (?:is|are) tormented by (?:(?<self>YOUR)|(?<source>.+?)(?:'|`|\u2019)s) frost for (?<amount>\d+) points? of non-melee damage[.!]" + Flags,
+    private static readonly Regex DamageShield = new(
+        @"^(?<target>.+?) (?:is|are) [A-Za-z]+ by (?:(?<self>YOUR)|(?<source>.+?)(?:'|`|\u2019)s) (?<ability>.+?) for (?<amount>\d+) points? of non-melee damage[.!]" + Flags,
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex UnattributedNonMelee = new(
@@ -66,7 +58,7 @@ public sealed class LogLineParser(string localPlayerName)
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex Direct = new(
-        @"^(?<source>.+?) (?<ability>frenzies on|frenzy on|hits|hit|smites|smite|claws|claw|stings|sting|slices|slice|smashes|smash|slashes|slash|cleaves|cleave|bashes|bash|kicks|kick|punches|punch|strikes|strike|reaves|reave|crushes|crush|pierces|pierce|bites|bite|mauls|maul|backstabs|backstab|shoots|shoot) (?<target>.+?) for (?<amount>\d+) points? of damage\." + Flags,
+        @"^(?<source>.+?) (?<ability>frenzies on|frenzy on|flurries|flurry|gores|gore|slams|slam|rends|rend|gnaws|gnaw|lashes|lash|hits|hit|smites|smite|claws|claw|stings|sting|slices|slice|smashes|smash|slashes|slash|cleaves|cleave|bashes|bash|kicks|kick|punches|punch|strikes|strike|reaves|reave|crushes|crush|pierces|pierce|bites|bite|mauls|maul|backstabs|backstab|shoots|shoot) (?<target>.+?) for (?<amount>\d+) points? of damage\." + Flags,
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex Healing = new(
@@ -105,7 +97,7 @@ public sealed class LogLineParser(string localPlayerName)
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static readonly Regex AbsorbedReactiveDamage = new(
-        @"^(?<target>.+?)(?:'|`|\u2019)s magical skin absorbs the damage of (?:(?<self>YOUR)|(?<source>.+?)(?:'|`|\u2019)s) (?<ability>thorns|flames|frost)\.$",
+        @"^(?<target>.+?)(?:'|`|\u2019)s magical skin absorbs the damage of (?:(?<self>YOUR)|(?<source>.+?)(?:'|`|\u2019)s) (?<ability>.+?)\.$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     // Stun lines name the effect but never the caster, so the source is left empty
@@ -289,7 +281,7 @@ public sealed class LogLineParser(string localPlayerName)
                 ? LocalPlayerName
                 : NormalizeSource(match.Groups["source"].Value);
             return new CombatOutcomeEvent(timestamp, source, NormalizeTarget(match.Groups["target"].Value),
-                match.Groups["ability"].Value, match.Groups["self"].Success
+                TitleSkill(match.Groups["ability"].Value), match.Groups["self"].Success
                     ? CombatOutcomeKind.SpellResist
                     : CombatOutcomeKind.DefensiveSpellAbsorb);
         }
@@ -349,22 +341,11 @@ public sealed class LogLineParser(string localPlayerName)
             return Create(timestamp, match, match.Groups["source"].Value, DamageCategory.Spell);
         }
 
-        if ((match = Thorns.Match(message)).Success)
+        if ((match = DamageShield.Match(message)).Success)
         {
             var source = match.Groups["self"].Success ? LocalPlayerName : match.Groups["source"].Value;
-            return Create(timestamp, match, source, DamageCategory.Reactive, "Thorns");
-        }
-
-        if ((match = Flames.Match(message)).Success)
-        {
-            var source = match.Groups["self"].Success ? LocalPlayerName : match.Groups["source"].Value;
-            return Create(timestamp, match, source, DamageCategory.Reactive, "Flames");
-        }
-
-        if ((match = Frost.Match(message)).Success)
-        {
-            var source = match.Groups["self"].Success ? LocalPlayerName : match.Groups["source"].Value;
-            return Create(timestamp, match, source, DamageCategory.Reactive, "Frost");
+            return Create(timestamp, match, source, DamageCategory.Reactive,
+                TitleSkill(match.Groups["ability"].Value));
         }
 
         return null;
@@ -504,6 +485,33 @@ public sealed class LogLineParser(string localPlayerName)
             value.Equals("shoot", StringComparison.OrdinalIgnoreCase)) return "Shoot";
         if (value.Equals("frenzies on", StringComparison.OrdinalIgnoreCase) ||
             value.Equals("frenzy on", StringComparison.OrdinalIgnoreCase)) return "Frenzy";
+        if (value.Equals("flurries", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("flurry", StringComparison.OrdinalIgnoreCase)) return "Flurry";
+        if (value.Equals("gores", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("gore", StringComparison.OrdinalIgnoreCase)) return "Gore";
+        if (value.Equals("slams", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("slam", StringComparison.OrdinalIgnoreCase)) return "Slam";
+        if (value.Equals("rends", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("rend", StringComparison.OrdinalIgnoreCase)) return "Rend";
+        if (value.Equals("gnaws", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("gnaw", StringComparison.OrdinalIgnoreCase)) return "Gnaw";
+        if (value.Equals("lashes", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("lash", StringComparison.OrdinalIgnoreCase)) return "Lash";
         return value;
+    }
+
+    private static string TitleSkill(string raw)
+    {
+        var words = raw.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length == 0) return raw.Trim();
+        for (var i = 0; i < words.Length; i++)
+        {
+            var word = words[i];
+            words[i] = word.Length == 1
+                ? char.ToUpperInvariant(word[0]).ToString()
+                : char.ToUpperInvariant(word[0]) + word[1..].ToLowerInvariant();
+        }
+
+        return string.Join(' ', words);
     }
 }

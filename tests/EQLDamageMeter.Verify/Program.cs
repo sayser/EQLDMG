@@ -129,7 +129,24 @@ internal static class Program
 
         Check("Thorns",
             parser.TryParse(stamp + "a rat is pierced by YOUR thorns for 3 points of non-melee damage.", out var thorns) &&
-            thorns!.Damage is { Amount: 3, Ability: "Thorns", Category: DamageCategory.Reactive });
+            thorns!.Damage is { Amount: 3, Ability: "Thorns", Category: DamageCategory.Reactive } &&
+            thorns.Damage.Source == "Sayser");
+
+        Check("Melee gore",
+            parser.TryParse(stamp + "A wolf gores a rat for 18 points of damage.", out var gore) &&
+            gore!.Damage is { Amount: 18, Ability: "Gore", Category: DamageCategory.Melee });
+
+        Check("Melee flurry",
+            parser.TryParse(stamp + "You flurry a rat for 9 points of damage.", out var flurry) &&
+            flurry!.Damage is { Amount: 9, Ability: "Flurry", Category: DamageCategory.Melee, Source: "Sayser" });
+
+        Check("Generic damage shield",
+            parser.TryParse(stamp + "a rat is lashed by YOUR vines for 4 points of non-melee damage.", out var vines) &&
+            vines!.Damage is { Amount: 4, Ability: "Vines", Category: DamageCategory.Reactive, Source: "Sayser" });
+
+        Check("Incoming damage shield",
+            parser.TryParse(stamp + "YOU are burned by a rat's flames for 7 points of non-melee damage!", out var incoming) &&
+            incoming!.Damage is { Amount: 7, Ability: "Flames", Category: DamageCategory.Reactive, Source: "a rat", Target: "Sayser" });
 
         Check("Spell damage",
             parser.TryParse(stamp + "Sayser hit a rat for 100 points of fire damage by Firebolt.", out var spell) &&
@@ -2074,6 +2091,10 @@ internal static class Program
             gorga.IslandOrder == 3 && gorga.BossName == "Gorgalosk" && gorga.HasBoss);
         Check("Sky drop wind rune group",
             SkyDropSource.Parse("", "Wind Rune Ena").IslandName == "Wind Runes");
+        Check("Item use index names sky quests",
+            ItemUseIndex.QuestsFor("Bixie Essence").Any(quest =>
+                quest.Contains("Plane of Sky", StringComparison.OrdinalIgnoreCase)) &&
+            ItemUseIndex.QuestsFor("Efreeti Standard +2").Count > 0);
 
         var cleric = new SkyClassCatalog
         {

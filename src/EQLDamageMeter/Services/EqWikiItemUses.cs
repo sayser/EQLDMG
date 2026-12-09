@@ -21,12 +21,15 @@ public static partial class EqWikiItemUses
         if (string.IsNullOrWhiteSpace(itemName))
             return (new ItemUseInfo([], [], string.Empty), "Choose an item first.");
 
+        var localQuests = ItemUseIndex.QuestsFor(itemName);
         try
         {
             var page = itemName.Trim();
             var wikitext = await FetchWikitextAsync(page, cancellationToken);
             var quests = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var recipes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var quest in localQuests)
+                quests.Add(quest);
 
             if (!string.IsNullOrWhiteSpace(wikitext))
             {
@@ -84,16 +87,23 @@ public static partial class EqWikiItemUses
         }
         catch (HttpRequestException)
         {
-            return (new ItemUseInfo([], [], string.Empty), "Could not reach eqlwiki.com.");
+            return LocalOrError(localQuests, "Could not reach eqlwiki.com.");
         }
         catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            return (new ItemUseInfo([], [], string.Empty), "The wiki request timed out.");
+            return LocalOrError(localQuests, "The wiki request timed out.");
         }
         catch (JsonException)
         {
-            return (new ItemUseInfo([], [], string.Empty), "The wiki response could not be read.");
+            return LocalOrError(localQuests, "The wiki response could not be read.");
         }
+    }
+
+    private static (ItemUseInfo Info, string? Error) LocalOrError(IReadOnlyList<string> localQuests, string error)
+    {
+        if (localQuests.Count == 0)
+            return (new ItemUseInfo([], [], string.Empty), error);
+        return (new ItemUseInfo(localQuests, [], "Quests: " + string.Join(", ", localQuests)), null);
     }
 
     private static async Task<string?> FetchWikitextAsync(string page, CancellationToken cancellationToken)

@@ -54,6 +54,8 @@ DEFENSE AND MITIGATION
 - Tracks incoming damage by source and ability.
 - Tracks dodge, parry, block, and riposte outcomes.
 - Tracks supported melee and spell absorption outcomes.
+- Melee includes gore, slam, rend, gnaw, lash, and flurry.
+- Damage shields of any skill name are counted, including thorns, flames, and frost.
 - Tracks incoming spell resists.
 - Shows mitigation as a percent of incoming hits that were dodge, parry, block, riposte, absorb, or resist, plus counts for each outcome.
 
@@ -83,6 +85,7 @@ PLANE OF SKY
 - Dragon's Hoard is included only when that window is open at a banker. Scan dump warns if the Hoard section is missing and does not zero Hoard counts.
 - A class card turns gold with an unlocked label when every Sky quest for that class is completed.
 - List all needed items shows remaining Sky quest parts grouped by island and boss. Click the button again after looting or completing a quest to refresh.
+- Loot rows name the Plane of Sky quest that uses a drop. The mob loot table also lists other quests and recipes from the wiki.
 - Currency-tab Wind Runes still follow the log, because that tab is not in the inventory dump.
 
 

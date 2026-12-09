@@ -2249,7 +2249,12 @@
                                                             <ColumnDefinition Width="120" />
                                                             <ColumnDefinition Width="50" />
                                                         </Grid.ColumnDefinitions>
-                                                        <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                                        <StackPanel>
+                                                            <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Text="{Binding Uses}" Foreground="#FFBD57" FontSize="11"
+                                                                       Margin="0,2,0,0" TextWrapping="Wrap"
+                                                                       Visibility="{Binding UsesVisibility}" />
+                                                        </StackPanel>
                                                         <TextBlock Grid.Column="1" Text="{Binding Disposition}" Foreground="#8BA9BD" />
                                                         <TextBlock Grid.Column="2" Text="{Binding ValueText}" Foreground="#A98BFF"
                                                                    TextTrimming="CharacterEllipsis" />
@@ -2416,7 +2421,12 @@
                                                             <ColumnDefinition Width="120" />
                                                             <ColumnDefinition Width="50" />
                                                         </Grid.ColumnDefinitions>
-                                                        <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                                        <StackPanel>
+                                                            <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Text="{Binding Uses}" Foreground="#FFBD57" FontSize="11"
+                                                                       Margin="0,2,0,0" TextWrapping="Wrap"
+                                                                       Visibility="{Binding UsesVisibility}" />
+                                                        </StackPanel>
                                                         <TextBlock Grid.Column="1" Text="{Binding Disposition}" Foreground="#8BA9BD" />
                                                         <TextBlock Grid.Column="2" Text="{Binding ValueText}" Foreground="#A98BFF"
                                                                    TextTrimming="CharacterEllipsis" />
