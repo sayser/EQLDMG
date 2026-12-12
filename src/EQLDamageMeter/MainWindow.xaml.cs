@@ -93,8 +93,9 @@ public partial class MainWindow : Window, IAsyncDisposable
         if (dialog.ShowDialog() != true) return;
         BuffAlertService.VolumePercent = dialog.ResultVolumePercent;
         SpeechPlayback.Settings = dialog.ResultVoice;
-        await AppSettingsStore.TrySaveAlertVolumePercentAsync(dialog.ResultVolumePercent);
-        await AppSettingsStore.TrySaveVoiceAsync(dialog.ResultVoice);
+        if (!await AppSettingsStore.TrySaveAlertSettingsAsync(dialog.ResultVolumePercent, dialog.ResultVoice))
+            MessageBox.Show(this, "The alert settings are active for this run, but could not be saved to settings.json.",
+                "Alert settings", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
     private void ApplyMouseHighlight()
@@ -266,12 +267,8 @@ public partial class MainWindow : Window, IAsyncDisposable
     private async void QuestOpenSearch_Click(object sender, RoutedEventArgs e) =>
         await _viewModel.QuestTracker.LoadSelectedSearchAsync();
 
-    private async void QuestSuggestionChosen(object sender, RoutedEventArgs e)
-    {
-        var title = _viewModel.QuestTracker.SearchText;
-        if (!string.IsNullOrWhiteSpace(title))
-            await _viewModel.QuestTracker.SelectSuggestionAsync(title);
-    }
+    private async void QuestSuggestionChosen(object sender, RoutedEventArgs e) =>
+        await _viewModel.QuestTracker.LoadSelectedSearchAsync();
 
     private void QuestTrackItem_Click(object sender, RoutedEventArgs e)
     {
@@ -319,21 +316,6 @@ public partial class MainWindow : Window, IAsyncDisposable
         {
             e.Handled = true;
             _viewModel.Items.OpenUseLink(link);
-        }
-    }
-
-    private async void BisFind_Click(object sender, RoutedEventArgs e) =>
-        await _viewModel.Bis.FindBisAsync();
-
-    private void BisOpenWiki_Click(object sender, RoutedEventArgs e) =>
-        _viewModel.Bis.OpenSelectedWiki();
-
-    private void BisAltWiki_MouseUp(object sender, MouseButtonEventArgs e)
-    {
-        if (sender is FrameworkElement { DataContext: BisPickViewModel pick })
-        {
-            pick.OpenWiki();
-            e.Handled = true;
         }
     }
 
@@ -475,6 +457,7 @@ public partial class MainWindow : Window, IAsyncDisposable
         };
         _overlay.Show();
         RefreshOverlaysToggleButton();
+        _viewModel.RefreshDisplayNow();
     }
 
     private void ShowBuffOverlay()

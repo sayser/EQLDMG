@@ -20,8 +20,8 @@ public static class AppPaths
         "questtracker.json",
         "quest_catalog.json",
         "skytracker.json",
-        "bis_catalog.json",
-        "bis_items.json"
+        "quest_item_index.json",
+        "raid_lockouts.json"
     ];
 
     public static string AppDirectory { get; } = ResolveAppDirectory();

@@ -12,23 +12,20 @@ public sealed class SpellIconAtlas
     private const int CellsPerRow = SheetSize / CellSize;
     private const int CellsPerSheet = CellsPerRow * CellsPerRow;
 
-    private readonly string _sheetDirectory;
+    private readonly string[] _sheetDirectories;
     private readonly Dictionary<int, ImageSource> _icons = [];
     private readonly Dictionary<int, byte[]?> _sheets = [];
     private readonly object _gate = new();
 
-    private SpellIconAtlas(string sheetDirectory) => _sheetDirectory = sheetDirectory;
+    private SpellIconAtlas(string[] sheetDirectories) => _sheetDirectories = sheetDirectories;
 
     public static SpellIconAtlas? TryCreate(string installDirectory,
         SpellIconStyle style = SpellIconStyle.Modern)
     {
-        foreach (var folder in EnumerateSheetFolders(installDirectory, style))
-        {
-            if (!Directory.Exists(folder)) continue;
-            if (!File.Exists(Path.Combine(folder, "Spells01.tga"))) continue;
-            return new SpellIconAtlas(folder);
-        }
-        return null;
+        var folders = EnumerateSheetFolders(installDirectory, style).Where(Directory.Exists).ToArray();
+        return folders.Any(folder => File.Exists(Path.Combine(folder, "Spells01.tga")))
+            ? new SpellIconAtlas(folders)
+            : null;
     }
 
     private static IEnumerable<string> EnumerateSheetFolders(string installDirectory, SpellIconStyle style)
@@ -49,7 +46,7 @@ public sealed class SpellIconAtlas
 
     public ImageSource? GetIcon(int iconId)
     {
-        if (iconId <= 0) return null;
+        if (iconId < 0) return null;
         lock (_gate)
         {
             if (_icons.TryGetValue(iconId, out var cached)) return cached;
@@ -125,27 +122,22 @@ public sealed class SpellIconAtlas
     private byte[]? LoadSheet(int sheetIndex)
     {
         if (_sheets.TryGetValue(sheetIndex, out var cached)) return cached;
-        var path = Path.Combine(_sheetDirectory, $"Spells{sheetIndex + 1:00}.tga");
-        byte[]? pixels = null;
-        try
+        var fileName = $"Spells{sheetIndex + 1:00}.tga";
+        foreach (var folder in _sheetDirectories)
         {
-            if (File.Exists(path)) pixels = TgaReader.ReadBgra32(path, SheetSize, SheetSize);
-        }
-        catch (IOException)
-        {
-            pixels = null;
-        }
-        catch (UnauthorizedAccessException)
-        {
-            pixels = null;
-        }
-        catch (InvalidDataException)
-        {
-            pixels = null;
+            var path = Path.Combine(folder, fileName);
+            if (!File.Exists(path)) continue;
+            try
+            {
+                return _sheets[sheetIndex] = TgaReader.ReadBgra32(path, SheetSize, SheetSize);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                // This skin may not have a usable copy; try the other installed skin.
+            }
         }
 
-        _sheets[sheetIndex] = pixels;
-        return pixels;
+        return _sheets[sheetIndex] = null;
     }
 }
 

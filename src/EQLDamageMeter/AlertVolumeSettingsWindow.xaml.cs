@@ -22,8 +22,18 @@ public partial class AlertVolumeSettingsWindow : Window
 
     private void Preview_Click(object sender, RoutedEventArgs e)
     {
-        ApplyPreviewSettings();
-        _ = Task.Run(() => SpeechPlayback.Preview());
+        var voice = _model.ToVoiceSettings();
+        var volume = _model.VolumePercent;
+        var label = _model.SelectedVoice?.Label ?? "the default voice";
+        _ = Task.Run(() => SpeechPlayback.Speak($"This is {label}.", volume, voice.Engine,
+            voice.Engine == VoiceEngineKind.Natural ? voice.NaturalVoiceId : voice.WindowsVoiceId));
+    }
+
+    private void PreviewPotential_Click(object sender, RoutedEventArgs e)
+    {
+        var voice = _model.ToVoiceSettings();
+        var volume = _model.VolumePercent;
+        _ = Task.Run(() => PotentialDropAlerts.Speak("Mote of Grand Potential dropped", voice, volume));
     }
 
     private async void Download_Click(object sender, RoutedEventArgs e)
@@ -89,12 +99,9 @@ public partial class AlertVolumeSettingsWindow : Window
         Close();
     }
 
-    private void ApplyPreviewSettings()
-    {
-        BuffAlertService.VolumePercent = _model.VolumePercent;
-        SpeechPlayback.Settings = _model.ToVoiceSettings();
-    }
 }
+
+public sealed record PotentialVoiceOption(VoiceEngineKind? Engine, string Id, string Label);
 
 public sealed class EngineOption : ObservableObject
 {
@@ -120,12 +127,24 @@ public sealed class AlertVolumeSettingsViewModel : ObservableObject
     private string _voiceStatus = string.Empty;
     private bool _bossDefeatSoundEnabled;
     private string _bossDefeatSoundPath = string.Empty;
+    private bool _potentialTrackingEnabled;
+    private PotentialVoiceOption? _selectedPotentialVoice;
 
     public AlertVolumeSettingsViewModel(int volumePercent, VoiceSettings voice)
     {
         _volumePercent = Math.Clamp(volumePercent, 0, 100);
         _bossDefeatSoundEnabled = voice.BossDefeatSoundEnabled;
         _bossDefeatSoundPath = EventSoundService.ResolveSoundPath(voice.BossDefeatSoundPath);
+        _potentialTrackingEnabled = voice.PotentialTrackingEnabled;
+        PotentialVoices =
+        [
+            new(null, "", "Use general alert voice"),
+            .. WindowsTts.ListVoices().Select(option => new PotentialVoiceOption(VoiceEngineKind.Windows, option.Id, $"Windows · {option.Label}")),
+            .. NaturalTts.Voices.Select(option => new PotentialVoiceOption(VoiceEngineKind.Natural, option.Id, $"Natural · {option.Label}"))
+        ];
+        _selectedPotentialVoice = PotentialVoices.FirstOrDefault(option =>
+            option.Engine == voice.PotentialVoiceEngine && option.Id.Equals(voice.PotentialVoiceId, StringComparison.OrdinalIgnoreCase))
+            ?? PotentialVoices[0];
         Engines =
         [
             new EngineOption { Kind = VoiceEngineKind.Windows, Label = "Windows Voice (built-in)" },
@@ -144,6 +163,24 @@ public sealed class AlertVolumeSettingsViewModel : ObservableObject
 
     public ObservableCollection<EngineOption> Engines { get; }
     public ObservableCollection<VoiceOption> Voices { get; } = [];
+    public IReadOnlyList<PotentialVoiceOption> PotentialVoices { get; }
+    public bool PotentialTrackingEnabled
+    {
+        get => _potentialTrackingEnabled;
+        set
+        {
+            if (SetProperty(ref _potentialTrackingEnabled, value)) RefreshDownloadState();
+        }
+    }
+
+    public PotentialVoiceOption? SelectedPotentialVoice
+    {
+        get => _selectedPotentialVoice;
+        set
+        {
+            if (value is not null && SetProperty(ref _selectedPotentialVoice, value)) RefreshDownloadState();
+        }
+    }
 
     public EngineOption SelectedEngine
     {
@@ -203,7 +240,8 @@ public sealed class AlertVolumeSettingsViewModel : ObservableObject
     }
 
     public string VolumeText => $"{VolumePercent}%";
-    public bool ShowDownload => SelectedEngine.Kind == VoiceEngineKind.Natural;
+    public bool ShowDownload => SelectedEngine.Kind == VoiceEngineKind.Natural ||
+        PotentialTrackingEnabled && SelectedPotentialVoice?.Engine == VoiceEngineKind.Natural;
     public bool CanDownload => ShowDownload && !IsBusy;
     public string DownloadButtonText => NaturalTts.IsDownloaded
         ? "Re-download natural voice pack"
@@ -230,7 +268,10 @@ public sealed class AlertVolumeSettingsViewModel : ObservableObject
             ? SelectedVoice?.Id ?? "af_heart"
             : "af_heart",
         BossDefeatSoundEnabled = BossDefeatSoundEnabled,
-        BossDefeatSoundPath = BossDefeatSoundPath
+        BossDefeatSoundPath = BossDefeatSoundPath,
+        PotentialTrackingEnabled = PotentialTrackingEnabled,
+        PotentialVoiceEngine = SelectedPotentialVoice?.Engine,
+        PotentialVoiceId = SelectedPotentialVoice?.Id ?? ""
     };
 
     private void ReloadVoices(string? selectedId)

@@ -122,7 +122,7 @@ public sealed class SkyTrackerViewModel : ObservableObject
         get => _upgradeTier;
         set
         {
-            var clamped = Math.Clamp(value, 0, 10);
+            var clamped = Math.Clamp(value, 0, EqWikiItemUpgrade.MaxTier);
             if (!SetProperty(ref _upgradeTier, clamped)) return;
             RefreshDisplayStats();
         }

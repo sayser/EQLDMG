@@ -2,6 +2,7 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using System.Text;
 using EQLDamageMeter.Models;
 
 namespace EQLDamageMeter.Services;
@@ -22,44 +23,48 @@ public static partial class EqWikiQuestParser
         "Keepers of the Art", "Coldain Ring War"
     };
 
+    private static readonly HashSet<string> ReferenceHeadings = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Related Quests", "Related NPCs", "Related Zones", "See Also", "References"
+    };
+
     /// <summary>
     /// Wiki era templates that Template:PageEra currently marks as Out of Era.
     /// </summary>
     private static readonly string[] OutOfEraTemplateMarkers =
     [
-        "{{Epics Era",
-        "{{EpicQuests Era",
-        "{{Epic Quests Era",
-        "{{Kunark Era",
         "{{Velious Era",
         "{{Luclin Era",
         "{{Chardok Era",
         "{{Chardok Revamp Era",
         "{{FearHateRevamp Era",
+        "{{Hole VP Era",
+        "{{WarrensFearHateRevamp Era",
         "{{Unknown Era",
-        "{{PageEra|epics",
-        "{{PageEra|epicquests",
-        "{{PageEra|kunark",
         "{{PageEra|velious",
         "{{PageEra|luclin",
         "{{PageEra|chardok",
         "{{PageEra|chardokrevamp",
+        "{{PageEra|fearhaterevamp",
+        "{{PageEra|holevp",
+        "{{PageEra|warrensfearhaterevamp",
         "{{PageEra|unknown"
     ];
 
     public static async Task<(QuestDetails? Details, string? Error)> FetchAsync(string title,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (string.IsNullOrWhiteSpace(title))
             return (null, "Choose a quest first.");
 
         if (EqWikiQuestCatalog.IsExcludedTitle(title))
-            return (null, "That quest is Out of Era on eqlwiki and is not listed in EQDM.");
+            return (null, "Choose an individual quest, not a wiki index page.");
 
         try
         {
             var url =
-                "https://eqlwiki.com/api.php?action=parse&prop=wikitext&format=json&page=" +
+                "https://eqlwiki.com/api.php?action=parse&prop=wikitext%7Ccategories&format=json&redirects=1&page=" +
                 Uri.EscapeDataString(title.Trim());
             await using var stream = await Http.GetStreamAsync(url, cancellationToken);
             var payload = await JsonSerializer.DeserializeAsync<ParseResponse>(stream,
@@ -67,14 +72,24 @@ public static partial class EqWikiQuestParser
             var wikitext = payload?.Parse?.Wikitext?.Text;
             if (string.IsNullOrWhiteSpace(wikitext))
                 return (null, "That quest page could not be loaded from the wiki.");
-
-            if (IsOutOfEraWikitext(wikitext))
-                return (null, "That quest is marked Out of Era on eqlwiki and cannot be tracked.");
+            wikitext = StripInactiveMarkup(wikitext);
+            if (string.IsNullOrWhiteSpace(wikitext))
+                return (null, "That quest page has no active content.");
 
             var pageTitle = payload?.Parse?.Title?.Trim() is { Length: > 0 } parsedTitle
                 ? parsedTitle
                 : title.Trim();
-            return (Parse(pageTitle, wikitext), null);
+            var categories = payload?.Parse?.Categories?.Select(category => category.Name ?? "").ToArray() ?? [];
+            if (categories.Any(EqWikiQuestCatalog.IsUnsupportedCategory) || HasOutOfEraMarker(wikitext))
+                return (null, "The wiki lists this quest as out of era or unimplemented.");
+            if (EqWikiQuestCatalog.IsExcludedTitle(pageTitle) ||
+                (!categories.Any(EqWikiQuestCatalog.IsQuestCategory) &&
+                 !wikitext.Contains("questTopTable", StringComparison.OrdinalIgnoreCase)))
+                return (null, "That wiki page is not a quest.");
+
+            var details = ParseActivePage(pageTitle, wikitext);
+            cancellationToken.ThrowIfCancellationRequested();
+            return (details, null);
         }
         catch (HttpRequestException)
         {
@@ -88,44 +103,42 @@ public static partial class EqWikiQuestParser
         {
             return (null, "The wiki response could not be read.");
         }
-    }
-
-    public static bool IsOutOfEraWikitext(string? wikitext)
-    {
-        if (string.IsNullOrWhiteSpace(wikitext)) return false;
-        foreach (var marker in OutOfEraTemplateMarkers)
+        catch (System.IO.IOException)
         {
-            if (wikitext.Contains(marker, StringComparison.OrdinalIgnoreCase))
-                return true;
+            return (null, "The wiki response could not be read.");
         }
-
-        return false;
     }
 
-    public static QuestDetails Parse(string title, string wikitext)
+    public static bool IsOutOfEraWikitext(string? wikitext) =>
+        !string.IsNullOrWhiteSpace(wikitext) && HasOutOfEraMarker(StripInactiveMarkup(wikitext));
+
+    private static bool HasOutOfEraMarker(string activeWikitext) =>
+        OutOfEraTemplateMarkers.Any(marker => activeWikitext.Contains(marker, StringComparison.OrdinalIgnoreCase));
+
+    public static QuestDetails Parse(string title, string wikitext) =>
+        ParseActivePage(title, StripInactiveMarkup(wikitext));
+
+    private static QuestDetails ParseActivePage(string title, string wikitext)
     {
-        var checklistSection = ExtractSectionBody(wikitext, "Checklist");
-        var walkthroughSection = FirstNonEmpty(
-            ExtractSectionBody(wikitext, "Walkthrough"),
-            ExtractSectionBody(wikitext, "Short Walkthrough"));
-        // Some long quests (e.g. Coldain Ring 10) are prose-only with no section headers.
+        var checklistSection = ExcludeReferenceSections(ExtractSectionBody(wikitext, "Checklist"));
+        var walkthroughSection = ExcludeReferenceSections(ExtractSectionBody(wikitext, "Walkthrough"));
+        var shortWalkthrough = ExcludeReferenceSections(ExtractSectionBody(wikitext, "Short Walkthrough"));
+        // Some quests use custom headings ("Key to Old Sebilis") instead of a walkthrough heading.
         var proseFallback = string.IsNullOrWhiteSpace(checklistSection) &&
-                            string.IsNullOrWhiteSpace(walkthroughSection)
-            ? StripCategories(wikitext)
+                            string.IsNullOrWhiteSpace(walkthroughSection) &&
+                            string.IsNullOrWhiteSpace(shortWalkthrough)
+            ? ExcludeReferenceSections(StripCategories(InfoTableRegex().Replace(wikitext, string.Empty)))
             : string.Empty;
 
         var sourceForSteps = !string.IsNullOrWhiteSpace(checklistSection)
             ? checklistSection
-            : FirstNonEmpty(walkthroughSection, proseFallback);
+            : FirstNonEmpty(walkthroughSection, shortWalkthrough, proseFallback);
         var checklist = ExtractStepLines(sourceForSteps);
-        var itemSource = string.Join('\n',
-            checklistSection,
-            walkthroughSection,
-            proseFallback,
-            ExtractSectionBody(wikitext, "Related Items"),
-            ExtractSectionBody(wikitext, "Reward"),
-            ExtractSectionBody(wikitext, "Rewards"));
-        var suggested = ExtractSuggestedItems(itemSource);
+        var suggested = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var source in new[] { checklistSection, walkthroughSection, shortWalkthrough, proseFallback })
+            AddSuggestedItems(suggested, source);
+        foreach (var section in new[] { "Related Items", "Required Items", "Reward", "Rewards" })
+            AddSuggestedItems(suggested, ExtractSectionBody(wikitext, section), itemList: true);
 
         var startZone = ReadTableField(wikitext, "Start Zone");
         if (string.IsNullOrWhiteSpace(startZone))
@@ -134,7 +147,7 @@ public static partial class EqWikiQuestParser
         return new QuestDetails
         {
             Title = title,
-            WikiUrl = EqWikiLinks.BaseUrl + title.Replace(' ', '_'),
+            WikiUrl = EqWikiLinks.ForPage(title),
             StartZone = CleanField(startZone),
             QuestGiver = CleanField(ReadTableField(wikitext, "Quest Giver")),
             RecommendedLevel = CleanField(
@@ -145,7 +158,7 @@ public static partial class EqWikiQuestParser
             RelatedZones = CleanField(ReadTableField(wikitext, "Related Zones")),
             RelatedNpcs = CleanField(ReadTableField(wikitext, "Related NPCs")),
             ChecklistLines = checklist,
-            SuggestedItems = suggested
+            SuggestedItems = suggested.OrderBy(item => item, StringComparer.OrdinalIgnoreCase).ToArray()
         };
     }
 
@@ -154,7 +167,7 @@ public static partial class EqWikiQuestParser
         foreach (Match row in TableRowRegex().Matches(wikitext))
         {
             var header = row.Groups["header"].Value;
-            if (!header.Contains(label, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!header.Trim().TrimEnd(':').TrimEnd().Equals(label, StringComparison.OrdinalIgnoreCase)) continue;
             return row.Groups["value"].Value.Trim();
         }
 
@@ -167,8 +180,48 @@ public static partial class EqWikiQuestParser
 
     private static string ExtractSectionBody(string wikitext, string heading)
     {
-        var match = SectionRegex(heading).Match(wikitext);
-        return match.Success ? match.Groups["body"].Value : string.Empty;
+        var start = -1;
+        var level = 0;
+        foreach (Match match in HeadingRegex().Matches(wikitext))
+        {
+            var currentLevel = match.Groups["level"].Length;
+            if (start >= 0)
+            {
+                if (currentLevel <= level) return wikitext[start..match.Index];
+                continue;
+            }
+
+            if (!match.Groups["title"].Value.Trim().Equals(heading, StringComparison.OrdinalIgnoreCase)) continue;
+            start = match.Index + match.Length;
+            level = currentLevel;
+        }
+        return start < 0 ? string.Empty : wikitext[start..];
+    }
+
+    private static string ExcludeReferenceSections(string wikitext)
+    {
+        if (wikitext.Length == 0) return wikitext;
+        var result = new StringBuilder(wikitext.Length);
+        var copyFrom = 0;
+        var skipLevel = 0;
+        foreach (Match match in HeadingRegex().Matches(wikitext))
+        {
+            var level = match.Groups["level"].Length;
+            if (skipLevel != 0)
+            {
+                if (level > skipLevel) continue;
+                skipLevel = 0;
+                copyFrom = match.Index;
+            }
+
+            var heading = match.Groups["title"].Value.Trim();
+            if (!ReferenceHeadings.Contains(heading)) continue;
+            result.Append(wikitext, copyFrom, match.Index - copyFrom);
+            skipLevel = level;
+        }
+        if (skipLevel == 0)
+            result.Append(wikitext, copyFrom, wikitext.Length - copyFrom);
+        return result.ToString();
     }
 
     private static IReadOnlyList<string> ExtractStepLines(string sectionBody)
@@ -181,9 +234,9 @@ public static partial class EqWikiQuestParser
             var trimmed = raw.Trim();
             if (trimmed.Length == 0) continue;
 
-            if (trimmed.StartsWith('*'))
+            if ((trimmed[0] is '*' or '#') && !trimmed.StartsWith("#REDIRECT", StringComparison.OrdinalIgnoreCase))
             {
-                var bullet = CleanWikiMarkup(trimmed.TrimStart('*').Trim());
+                var bullet = CleanWikiMarkup(trimmed.TrimStart('*', '#').Trim());
                 if (bullet.Length == 0 || IsFactionStandingLine(bullet) || IsNoiseStep(bullet))
                     continue;
                 // Skip bare mob-name bullets from wave lists (e.g. Coldain ring war).
@@ -217,43 +270,81 @@ public static partial class EqWikiQuestParser
         return DeduplicatePreserveOrder(lines);
     }
 
-    private static IReadOnlyList<string> ExtractSuggestedItems(string rawWikitext)
+    private static void AddSuggestedItems(HashSet<string> items, string rawWikitext, bool itemList = false)
     {
-        var items = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        // Read links from original wikitext before display cleaning strips [[...]].
-        foreach (var link in ExtractLinks(rawWikitext))
+        var itemParents = new HashSet<int>();
+        foreach (var raw in rawWikitext.Split('\n'))
         {
-            if (!IsTrackableItemCandidate(link)) continue;
-            items.Add(link);
-        }
+            var trimmed = raw.Trim();
+            if (trimmed.Length == 0) continue;
+            var line = trimmed.TrimStart('*', '#').TrimStart();
+            var depth = trimmed.Length - trimmed.TrimStart('*', '#').Length;
+            itemParents.RemoveWhere(parent => parent >= depth);
+            if (line.Length == 0 || line.StartsWith(':') ||
+                IsNoiseStep(CleanWikiMarkup(line)) || IsFactionStandingLine(line)) continue;
 
-        // {{:Item Name}} / {{Item Name}} transclusions used for rewards/stats.
-        foreach (Match match in ItemTransclusionRegex().Matches(rawWikitext))
-        {
-            var name = match.Groups["item"].Value.Replace('_', ' ').Trim();
-            if (!IsTrackableItemCandidate(name)) continue;
-            items.Add(name);
-        }
+            var links = WikiLinkRegex().Matches(line);
+            var isItem = itemParents.Count > 0 ? true : (bool?)null;
+            var canExchange = ExchangeCueRegex().IsMatch(line);
+            var previous = 0;
+            foreach (Match match in links)
+            {
+                isItem = ApplyItemContext(line[previous..match.Index], isItem, canExchange);
+                previous = match.Index + match.Length;
+                var name = NormalizeLink(match.Groups["target"].Value);
+                if (!IsPossibleItem(name)) continue;
 
-        return items.OrderBy(item => item, StringComparer.OrdinalIgnoreCase).ToArray();
+                var bareLink = BareLinkAffixRegex().IsMatch(line[..match.Index]) &&
+                               BareLinkAffixRegex().IsMatch(line[previous..]);
+                if (isItem == true || (isItem is null &&
+                        (itemList || ItemSubjectRegex().IsMatch(line[previous..]) ||
+                         (bareLink && LooksLikeItem(name)))))
+                    items.Add(name);
+            }
+
+            if (depth > 0 && ItemListIntroRegex().IsMatch(line))
+                itemParents.Add(depth);
+
+            // Explicit page transclusions (e.g. {{:Greenmist}}) are how the wiki displays item stats.
+            foreach (Match match in ItemTransclusionRegex().Matches(line))
+            {
+                var name = match.Groups["item"].Value.Replace('_', ' ').Trim();
+                if (IsPossibleItem(name) &&
+                    (match.Groups["page"].Success || (itemList && LooksLikeItem(name))))
+                    items.Add(name);
+            }
+        }
     }
 
-    private static bool IsTrackableItemCandidate(string link)
+    private static bool? ApplyItemContext(string gap, bool? isItem, bool canExchange)
     {
-        if (string.IsNullOrWhiteSpace(link)) return false;
-        if (NoiseLinks.Contains(link)) return false;
-        if (link.StartsWith("Category:", StringComparison.OrdinalIgnoreCase)) return false;
-        if (link.StartsWith("Skill ", StringComparison.OrdinalIgnoreCase)) return false;
-        if (link.EndsWith(" Quest", StringComparison.OrdinalIgnoreCase)) return false;
-        if (link.EndsWith(" Quests", StringComparison.OrdinalIgnoreCase)) return false;
-        if (link.Equals("Minor Items", StringComparison.OrdinalIgnoreCase)) return false;
-        if (FactionNameRegex().IsMatch(link)) return false;
-        // Item names can contain zone words (Kedge Backbone, Solusek Mining Company Invoice).
-        if (LooksLikeItem(link)) return true;
-        if (LooksLikeZone(link)) return false;
-        if (LooksLikeNpc(link)) return false;
-        return false;
+        // The live checklist sometimes emphasizes the instruction before a
+        // quantity ("COMBINE FIRST!!! 4 [[Sarnak Whelp Head]]").
+        if (gap.Contains("!!", StringComparison.Ordinal))
+            gap = ItemQuantityEmphasisRegex().Replace(gap, "");
+        foreach (Match match in ItemContextRegex().Matches(gap))
+        {
+            if (match.Groups["pause"].Success) isItem = null;
+            else isItem = match.Groups["item"].Success || (match.Groups["exchange"].Success && canExchange);
+        }
+        return isItem;
+    }
+
+    private static bool IsPossibleItem(string link)
+    {
+        if (link.Length == 0 ||
+            (link.Contains(':') && !link.StartsWith("Spell:", StringComparison.OrdinalIgnoreCase) &&
+             !link.StartsWith("Song:", StringComparison.OrdinalIgnoreCase)) || NoiseLinks.Contains(link) ||
+            link.StartsWith("Skill ", StringComparison.OrdinalIgnoreCase) ||
+            QuestTitleRegex().IsMatch(link) ||
+            link.Equals("Minor Items", StringComparison.OrdinalIgnoreCase) ||
+            FactionNameRegex().IsMatch(link) || MobTitleRegex().IsMatch(link))
+            return false;
+
+        // An item name can contain a zone word (Kedge Backbone, Solusek Mining Company Invoice).
+        return LooksLikeItem(link) || (!LooksLikeZone(link) &&
+               !link.StartsWith("a ", StringComparison.OrdinalIgnoreCase) &&
+               !link.StartsWith("an ", StringComparison.OrdinalIgnoreCase));
     }
 
     private static bool IsFactionStandingLine(string text) =>
@@ -274,23 +365,32 @@ public static partial class EqWikiQuestParser
                normalized.StartsWith("You say,", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static IEnumerable<string> ExtractLinks(string text)
+    private static string NormalizeLink(string target)
     {
-        foreach (Match match in WikiLinkRegex().Matches(text))
+        var end = target.IndexOfAny(['|', '#']);
+        return (end < 0 ? target : target[..end]).Replace('_', ' ').Trim();
+    }
+
+    public static string StripInactiveMarkup(string text)
+    {
+        text = HtmlCommentRegex().Replace(text, string.Empty);
+        if (!StruckTagRegex().IsMatch(text)) return text;
+        var result = new StringBuilder(text.Length);
+        var depth = 0;
+        var position = 0;
+        foreach (Match tag in StruckTagRegex().Matches(text))
         {
-            var target = match.Groups["target"].Value.Trim();
-            if (target.StartsWith("File:", StringComparison.OrdinalIgnoreCase) ||
-                target.StartsWith("Image:", StringComparison.OrdinalIgnoreCase) ||
-                target.StartsWith("Category:", StringComparison.OrdinalIgnoreCase))
-                continue;
-            var pipe = target.IndexOf('|');
-            if (pipe >= 0) target = target[..pipe].Trim();
-            // Section links like Skill Baking#Guide -> Skill Baking
-            var hash = target.IndexOf('#');
-            if (hash >= 0) target = target[..hash].Trim();
-            target = target.Replace('_', ' ').Trim();
-            if (target.Length > 0) yield return target;
+            if (depth == 0)
+                result.Append(text, position, tag.Index - position);
+            if (tag.Groups["close"].Success)
+                depth = Math.Max(0, depth - 1);
+            else if (!tag.Value.AsSpan(0, tag.Length - 1).TrimEnd().EndsWith("/"))
+                depth++;
+            position = tag.Index + tag.Length;
         }
+        if (depth == 0)
+            result.Append(text, position, text.Length - position);
+        return result.ToString();
     }
 
     private static string CleanField(string value)
@@ -416,34 +516,71 @@ public static partial class EqWikiQuestParser
     [GeneratedRegex(@"<[^>]+>", RegexOptions.CultureInvariant)]
     private static partial Regex HtmlTagRegex();
 
+    [GeneratedRegex(@"<!--.*?(?:-->|\z)", RegexOptions.CultureInvariant | RegexOptions.Singleline)]
+    private static partial Regex HtmlCommentRegex();
+
+    [GeneratedRegex(@"<(?<close>/)?(?:s|strike|del)(?=[\s/>])[^>]*>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex StruckTagRegex();
+
     [GeneratedRegex(@"\s+")]
     private static partial Regex WhitespaceRegex();
 
     [GeneratedRegex(
-        @"!\s*'''\s*(?<header>[^']+?)\s*'''\s*\|\s*(?<value>.+?)(?=\r?\n\s*\|-|\r?\n\s*!|\r?\n\s*\|\})",
+            @"!\s*'''\s*(?<header>[^']+?)\s*'''\s*\|\s*(?<value>.+?)(?=\r?\n\s*\|-|\r?\n\s*!|\r?\n\s*\|\})",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline)]
     private static partial Regex TableRowRegex();
 
-    private static Regex SectionRegex(string heading) => new(
-        @"==\s*" + Regex.Escape(heading) + @"\s*==(?<body>.*?)(?=\r?\n==[^=]|\z)",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline);
+    [GeneratedRegex(@"^(?<level>={2,6})(?!=)[ \t]*(?<title>[^=\r\n].*?)[ \t]*\k<level>[ \t]*\r?$",
+        RegexOptions.Multiline | RegexOptions.CultureInvariant)]
+    private static partial Regex HeadingRegex();
+
+    [GeneratedRegex(@"^\{\|[^\r\n]*\bquestTopTable\b.*?^\|\}[ \t]*\r?$",
+        RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.Singleline | RegexOptions.CultureInvariant)]
+    private static partial Regex InfoTableRegex();
 
     [GeneratedRegex(
-        @"\b(loot|looted|receive|received|give|bring|hand in|turn in|need|requires?|drop(?:s|ped)?|camp|combine|recipe)\b",
+        @"\b(loot(?:ed)?|receiv\w+|give|bring|hand in|turn in|need|requires?|drop(?:s|ped)?|camp|combine|recipe|collect|trade|pick ?up|buy|obtain|acquire)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ItemCueRegex();
 
     [GeneratedRegex(
-        @"\b(Ring|Scythe|Heart|Sword|Shield|Amulet|Cloak|Boots|Helm|Cap|Tome|Page|Note|Torch|Gut|Scales?|Skull|Bone|Blood|Gem|Crystal|Idol|Totem|Key|Badge|Sash|Shackle|Headband|Horn|Lute|Doll|Invoice|Tendril|Backbone|Bits|Ears?|Pie|Paw|Flour|Spirits|Recipe|Head|Strings|Bongos|Dirk|Declaration|Insignia|Crown|Choker|Earring|Faceguard|Protection|Testimony|Kiss)\b",
+        @"\b(Ring|Scythe|Heart|Sword|Shield|Amulet|Cloak|Boots|Helm|Cap|Tome|Page|Note|Torch|Gut|Scales?|Skull|Bone|Blood|Gem|Crystal|Idol|Totem|Key|Badge|Sash|Shackle|Headband|Horn|Lute|Doll|Invoice|Tendril|Backbone|Bits|Ears?|Pie|Paw|Flour|Spirits|Recipe|Head|Strings|Bongos|Dirk|Declaration|Insignia|Crown|Choker|Earring|Faceguard|Protection|Testimony|Kiss|Ale|Khukri|Core|Tooth|Medallion|Disguise|Shard|Blade|Pattern|Necklace|Coin|Needle|Dagger)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ItemNameHintRegex();
+
+    [GeneratedRegex(
+        @"(?<pause>[.!?;])|\b(?:(?<item>turn in|hand in|pick ?up|loot(?:ed)?|drop(?:s|ped)?|receiv(?:e|es|ed)|bring|give|combine|collect|trade|get|buy|purchase|obtain|acquire|take|forge|create|fashion(?:ed)?)|(?<exchange>for)|(?:look for|speak with|speak to|talk to|go to|kill(?:ing|ed)?|hail|visit|enter|camp|find|spawns?|from|off of|off|to|in|into|within|with|at|by|on|near))\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ItemContextRegex();
+
+    [GeneratedRegex(@"!{2,}(?=\s+\d+\s*$)", RegexOptions.CultureInvariant)]
+    private static partial Regex ItemQuantityEmphasisRegex();
+
+    [GeneratedRegex(@"\b(kill(?:ing|ed)?|trade|offer|give|turn in|hand in|exchange)\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ExchangeCueRegex();
+
+    [GeneratedRegex(@"^\s*(?:s\s+)?(?:(?:drops?|is dropped|can be looted) (?:from|off|by)|is (?:needed|required))\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ItemSubjectRegex();
+
+    [GeneratedRegex(@"\b(loot|combine|collect|gather|obtain|requires?|ingredients|components|items|rewards)(?:\s+the following)?\s*[:!]?\s*'{0,3}\s*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ItemListIntroRegex();
+
+    [GeneratedRegex(@"^\s*(?:</?(?:ul|li|br)\s*/?>\s*|'{2,3}\s*|[.,:]|\d+\s*)*$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex BareLinkAffixRegex();
+
+    [GeneratedRegex(@"\bQuests?(?:\)|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex QuestTitleRegex();
 
     [GeneratedRegex(
         @"^(?:a |an |the )?(?:High )?((?:Priest|Cleric|Warrior|Warlord|Captain|General|Recruit|Veteran|Spearman|Archer|Guard)(?: of .+)?)$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex MobTitleRegex();
 
-    [GeneratedRegex(@"\{\{:?(?<item>[^{}|]+)\}\}", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\{\{(?<page>:)?(?<item>[^{}|]+)\}\}", RegexOptions.CultureInvariant)]
     private static partial Regex ItemTransclusionRegex();
 
     [GeneratedRegex(@"\[\[Category:(?<cat>[^\]]+)\]\]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -475,6 +612,15 @@ public static partial class EqWikiQuestParser
 
         [JsonPropertyName("wikitext")]
         public WikitextBlock? Wikitext { get; set; }
+
+        [JsonPropertyName("categories")]
+        public List<WikiCategory>? Categories { get; set; }
+    }
+
+    private sealed class WikiCategory
+    {
+        [JsonPropertyName("*")]
+        public string? Name { get; set; }
     }
 
     private sealed class WikitextBlock

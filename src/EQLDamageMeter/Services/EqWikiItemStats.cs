@@ -15,7 +15,25 @@ public static partial class EqWikiItemStats
         Spell
     }
 
-    public sealed record FetchResult(PageKind Kind, string ItemStats, EqWikiSpellPage.SpellInfo? Spell, string? Error);
+    public sealed record FetchResult(PageKind Kind, string ItemStats, EqWikiSpellPage.SpellInfo? Spell, string? Error)
+    {
+        public string? PageTitle { get; init; }
+    }
+
+    public static async Task<string?> FetchRankElevenItemStatsAsync(string baseTitle, CancellationToken token)
+    {
+        var title = baseTitle.Trim() + " +11";
+        var result = await FetchAsync(title, token);
+        return ExactRankElevenStats(result, title);
+    }
+
+    // Redirects to base pages (or unrelated equipment) are not ranked stats for this item.
+    internal static string? ExactRankElevenStats(FetchResult result, string requestedTitle) =>
+        result.Kind == PageKind.Item && result.Error is null &&
+        result.PageTitle is { } title &&
+        string.Equals(EqWikiItemSearch.NormalizeTitle(title), EqWikiItemSearch.NormalizeTitle(requestedTitle),
+            StringComparison.Ordinal) &&
+        EqWikiItemUpgrade.IsEquipment(result.ItemStats) ? result.ItemStats : null;
 
     public static async Task<(string Stats, string? Error)> FetchStatsAsync(string itemName,
         CancellationToken cancellationToken = default)
@@ -46,14 +64,16 @@ public static partial class EqWikiItemStats
                     "That wiki page could not be loaded.");
 
             if (EqWikiSpellPage.TryParse(wikitext, out var spell) && spell is not null)
-                return new FetchResult(PageKind.Spell, string.Empty, spell, null);
+                return new FetchResult(PageKind.Spell, string.Empty, spell, null)
+                    { PageTitle = payload?.Parse?.Title };
 
             var stats = ExtractStatsBlock(wikitext);
             if (string.IsNullOrWhiteSpace(stats))
                 return new FetchResult(PageKind.Item, string.Empty, null,
                     "No item stats or spell data were found on that wiki page.");
 
-            return new FetchResult(PageKind.Item, EqWikiItemUpgrade.WithWeaponRatio(stats), null, null);
+            return new FetchResult(PageKind.Item, EqWikiItemUpgrade.ApplyTier(stats, 0), null, null)
+                { PageTitle = payload?.Parse?.Title };
         }
         catch (HttpRequestException)
         {
@@ -95,7 +115,8 @@ public static partial class EqWikiItemStats
         return client;
     }
 
-    [GeneratedRegex(@"\|\s*statsblock\s*=\s*(.*?)(?:\n\|[a-zA-Z_]|\n\}\})", RegexOptions.Singleline)]
+    [GeneratedRegex(@"\|[ \t]*statsblock[ \t]*=(.*?)(?=^[ \t]*(?:\|[ \t]*[a-z][\w ]*[ \t]*=|\}\})|\z)",
+        RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.Singleline | RegexOptions.CultureInvariant)]
     private static partial Regex StatsBlockRegex();
 
     [GeneratedRegex(@"\[\[([^\]|#]+)(?:\|[^\]]+)?\]\]")]
@@ -112,6 +133,9 @@ public static partial class EqWikiItemStats
 
     private sealed class ParseBlock
     {
+        [JsonPropertyName("title")]
+        public string? Title { get; set; }
+
         [JsonPropertyName("wikitext")]
         public WikitextBlock? Wikitext { get; set; }
     }

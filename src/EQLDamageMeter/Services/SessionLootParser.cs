@@ -416,12 +416,9 @@ public static partial class SessionLootParser
         return mob.Length > 0;
     }
 
-    private static string CleanItemName(string value)
-    {
-        var item = value.Trim();
-        item = ItemArticleRegex().Replace(item, string.Empty);
-        return item.Trim();
-    }
+    // The message patterns have already removed the grammatical article.
+    // A second pass would change canonical titles such as "A Bone Key".
+    private static string CleanItemName(string value) => value.Trim();
 
     private static string CleanMobName(string value)
     {
@@ -489,9 +486,6 @@ public static partial class SessionLootParser
 
     [GeneratedRegex(@"^(a|an|the)\s+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ArticlePrefixRegex();
-
-    [GeneratedRegex(@"^(an?|the)\s+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex ItemArticleRegex();
 
     [GeneratedRegex(@"'s$", RegexOptions.CultureInvariant)]
     private static partial Regex PossessiveCorpseRegex();

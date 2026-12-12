@@ -19,6 +19,9 @@ quest_catalog.json
 skytracker.json
 sky_catalog.json
 !src/EQLDamageMeter/Assets/Data/sky_catalog.json
+quest_item_index.json
+raid_lockouts.json
+raid_lockouts.json.tmp
 bis_catalog.json
 bis_items.json
 Diagnostics/

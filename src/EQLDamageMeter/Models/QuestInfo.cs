@@ -2,6 +2,7 @@ namespace EQLDamageMeter.Models;
 
 public sealed class QuestCatalogDocument
 {
+    public int Version { get; set; }
     public DateTime FetchedAtUtc { get; set; }
     public List<string> Titles { get; set; } = [];
 }

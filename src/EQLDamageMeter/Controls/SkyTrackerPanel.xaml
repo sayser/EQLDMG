@@ -421,7 +421,7 @@
                             </Grid.ColumnDefinitions>
                             <TextBlock Text="+LEVEL" Foreground="#8BA9BD" VerticalAlignment="Center"
                                        FontWeight="SemiBold" FontSize="11" Margin="0,0,8,0" />
-                            <Slider Grid.Column="1" Minimum="0" Maximum="10" TickFrequency="1"
+                            <Slider Grid.Column="1" Minimum="0" Maximum="11" TickFrequency="1"
                                     IsSnapToTickEnabled="True" TickPlacement="BottomRight"
                                     Height="18" VerticalAlignment="Center"
                                     Value="{Binding UpgradeTier}" Foreground="#2FD8C7" />

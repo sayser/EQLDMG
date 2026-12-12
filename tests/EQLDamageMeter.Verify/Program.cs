@@ -10,7 +10,7 @@ namespace EQLDamageMeter.Verify;
 /// <summary>
 /// Headless verification of core EQDM services. Exit code = number of failures.
 /// </summary>
-internal static class Program
+internal static partial class Program
 {
     private static int _passed;
     private static int _failed;
@@ -18,6 +18,14 @@ internal static class Program
 
     private static int Main(string[] args)
     {
+        if (args.Contains("--wiki-live", StringComparer.OrdinalIgnoreCase))
+        {
+            RunLiveWikiChecksAsync().GetAwaiter().GetResult();
+            Console.WriteLine($"Live wiki: passed={_passed} failed={_failed}");
+            foreach (var failure in Failures) Console.WriteLine("  FAIL: " + failure);
+            return _failed;
+        }
+
         var runs = 4;
         if (args.Length > 0 && int.TryParse(args[0], out var requested) && requested > 0)
             runs = requested;
@@ -34,16 +42,23 @@ internal static class Program
             RunSection("GroupEncounter", RunGroupAndEncounterTests);
             RunSection("BuffTracker", RunBuffTrackerTests);
             RunSection("SpellCatalog", RunSpellCatalogBardSongTests);
+            RunSection("Spell icons", RunSpellIconTests);
             RunSection("SmartTiming", RunSmartTimingTests);
             RunSection("SessionLoot", RunSessionAndLootTests);
             RunSection("LatestKill", RunLatestKillVsHistoryTests);
             RunSection("QuestSkyStore", RunQuestSkyStoreTests);
             RunSection("SkyCatalog", RunSkyCatalogParserTests);
             RunSection("SkyLootLedger", RunSkyLootLedgerTests);
+            RunSection("Fight stats and recasts", RunFightStatsAndRecastTests);
+            RunSection("Per-enemy breakdown", RunSplitRegressionTests);
+            RunSection("Raid Tracker", RunRaidTrackerTests);
+            RunSection("Raid regressions", RunRaidRegressionTests);
+            RunSection("Quest regressions", RunQuestRegressionTests);
+            RunSection("Upgrade regressions", RunUpgradeRegressionTests);
+            RunSection("Mote/Fragment alerts", RunPotentialDropTests);
             RunSection("AppPaths", RunAppPathsAndGuardTests);
             RunSection("SpellTrackerStore", RunSpellTrackerStoreTests);
             RunSection("AlertMode", RunAlertModeTests);
-            RunSection("BisScoring", RunBisScoringTests);
             RunSection("EqWiki", RunEqWikiItemSourceTests);
 
             Console.WriteLine($"Run {run}: passed={_passed} failed={_failed}");
@@ -151,6 +166,16 @@ internal static class Program
         Check("Spell damage",
             parser.TryParse(stamp + "Sayser hit a rat for 100 points of fire damage by Firebolt.", out var spell) &&
             spell!.Damage is { Amount: 100, Ability: "Firebolt", Category: DamageCategory.Spell });
+
+        Check("A one-point melee hit reaches the parser and counts toward incoming damage",
+            parser.TryParse(stamp + "Froglok gaz knight kicks YOU for 1 point of damage.", out var oneHit) &&
+            oneHit!.Damage is { Amount: 1, Ability: "Kick", Category: DamageCategory.Melee, Target: "Sayser" });
+        Check("One-point spell and damage shield hits reach their respective parsers",
+            parser.TryParse(stamp + "Sayser hit a rat for 1 point of fire damage by Firebolt.", out var oneSpell) &&
+            oneSpell!.Damage is { Amount: 1, Category: DamageCategory.Spell } &&
+            parser.TryParse(stamp + "a rat is pierced by YOUR thorns for 1 point of non-melee damage.",
+                out var oneShield) &&
+            oneShield!.Damage is { Amount: 1, Category: DamageCategory.Reactive });
 
         Check("Unattributed non-melee",
             parser.TryParse(stamp + "You were hit by non-melee for 42 damage.", out var unm) &&
@@ -427,6 +452,70 @@ internal static class Program
         Check("Charm name collision local DPS counted", sayserDps is { Damage: 312 });
         Check("Charm name collision local miss counted", sayserDps is { Misses: >= 1 });
         Check("Charm name collision pet DPS counted", petDps is not null && petDps.Damage >= 92 + 313);
+
+        // Sebilis log: ranked Boltran's wears off mid-pull, the juggernaut
+        // attacks the player, then goes back to attacking on the player's side.
+        var seb = new EncounterTracker("Sayser");
+        var sebGroup = new GroupStateTracker("Sayser");
+        var sebAt = new DateTime(2026, 12, 11, 17, 10, 48);
+        void FeedSeb(int seconds, string message)
+        {
+            var at = sebAt.AddSeconds(seconds);
+            seb.FinalizeIfInactive(at);
+            var line = $"[{at.ToString("ddd MMM dd HH:mm:ss yyyy", CultureInfo.InvariantCulture)}] {message}";
+            if (!parser.TryParse(line, out var parsed) || parsed is null)
+                throw new InvalidOperationException("Bad Sebilis fixture: " + line);
+            var change = sebGroup.Process(parsed.Message, at);
+            if (parsed.Damage is { } damage) sebGroup.ObserveDamage(damage);
+            if (parsed.Outcome is { } outcome) sebGroup.ObserveOutcome(outcome);
+            seb.ApplyGroupChange(change, at);
+            seb.ProcessMessage(at, parsed.Message);
+            if (parsed.Damage is { } d) seb.Process(d, sebGroup);
+            if (parsed.Outcome is { } o) seb.ProcessOutcome(o, sebGroup);
+        }
+
+        FeedSeb(-6, "You begin casting Boltran`s Agacerie X.");
+        FeedSeb(-4, "sebilite juggernaut has been charmed.");
+        Check("Ranked Boltran's Agacerie binds the charmed pet without waiting for a pet command",
+            sebGroup.TryGetControlledPetOwner("sebilite juggernaut", out var boltranOwner) && boltranOwner == "Sayser");
+        FeedSeb(0, "You slash froglok reet shaman for 693 points of damage.");
+        FeedSeb(3, "Sebilite juggernaut told you, 'Attacking froglok reet shaman Master.'");
+        FeedSeb(13, "You have slain froglok reet shaman!");
+        FeedSeb(16, "Your Boltran's Agacerie spell has worn off of sebilite juggernaut.");
+        Check("Boltran's wear-off releases the pet", !sebGroup.IsConfirmedMemberOrPet("sebilite juggernaut"));
+        FeedSeb(16, "Sebilite juggernaut tries to hit YOU, but misses!");
+        Check("A real hostile miss during kill grace resumes the timer", seb.CompletionCandidateAt is null);
+        FeedSeb(16, "Sebilite juggernaut kicks YOU for 63 points of damage.");
+        FeedSeb(19, "You begin casting Boltran's Agacerie X.");
+        FeedSeb(21, "sebilite juggernaut has been charmed.");
+        Check("Recharming the last hostile starts the normal completion grace",
+            seb.CompletionCandidateAt == sebAt.AddSeconds(21));
+        FeedSeb(25, "You kick froglok reet shaman for 124 points of damage.");
+        FeedSeb(29, "Sebilite juggernaut hits froglok reet shaman for 100 points of damage.");
+        FeedSeb(41, "Froglok reet shaman tries to hit sebilite juggernaut, but misses!");
+        Check("New damage during charm grace keeps the pull open and counts pet damage",
+            seb.StartedAt == sebAt && seb.CompletionCandidateAt is null &&
+            seb.Combatants.Any(c => c.OwnerName == "Sayser" && c.Damage == 100));
+        FeedSeb(43, "You have slain froglok reet shaman!");
+        seb.FinalizeIfInactive(sebAt.AddSeconds(48));
+        Check("Sebilis pull stops at the last shaman kill instead of waiting for the idle timeout",
+            seb.IsFinalized && seb.EndedAt == sebAt.AddSeconds(43) &&
+            seb.GetElapsedSeconds(sebAt.AddSeconds(90)) == 43);
+
+        var charmInMultiPull = new EncounterTracker("Sayser");
+        var multiGroup = new GroupStateTracker("Sayser");
+        charmInMultiPull.Process(new DamageEvent(sebAt, "Sayser", "a rat", 10, "Slash", DamageCategory.Melee, false), multiGroup);
+        charmInMultiPull.Process(new DamageEvent(sebAt, "Sayser", "a bat", 10, "Slash", DamageCategory.Melee, false), multiGroup);
+        charmInMultiPull.ProcessMessage(sebAt.AddSeconds(1), "a rat has been mesmerized.");
+        multiGroup.Process("You begin casting Boltran's Agacerie X.", sebAt.AddSeconds(2));
+        charmInMultiPull.ApplyGroupChange(multiGroup.Process("a rat has been charmed.", sebAt.AddSeconds(4)), sebAt.AddSeconds(4));
+        charmInMultiPull.FinalizeIfInactive(sebAt.AddSeconds(9));
+        Check("Charm does not complete the encounter while a different enemy remains active",
+            !charmInMultiPull.IsFinalized && charmInMultiPull.CompletionCandidateAt is null);
+        charmInMultiPull.ProcessMessage(sebAt.AddSeconds(10), "You have slain a bat!");
+        charmInMultiPull.FinalizeIfInactive(sebAt.AddSeconds(15));
+        Check("A formerly mezzed, now controlled mob does not hold the fight open",
+            charmInMultiPull.IsFinalized && charmInMultiPull.EndedAt == sebAt.AddSeconds(10));
 
         var procEncounter = new EncounterTracker("Sayser");
         var procGroup = new GroupStateTracker("Sayser");
@@ -1941,11 +2030,61 @@ internal static class Program
             part.FoundCount = Math.Min(part.NeededCount, part.FoundCount + 1);
             Check("Sky no overshoot", part.FoundCount == 2);
 
-            // Wiki era filter uses Template:PageEra markers in wikitext, not categories.
-            Check("Out of era epic template",
-                EqWikiQuestParser.IsOutOfEraWikitext("{{Epic Quests Era|page}} walkthrough"));
+            Check("Kunark and epic quest pages are in the current wiki era",
+                !EqWikiQuestParser.IsOutOfEraWikitext("{{Kunark Era}}{{Epic Quests Era|page}}") &&
+                !EqWikiQuestCatalog.IsExcludedTitle("Warrior Epic Quest") &&
+                !EqWikiQuestCatalog.IsUnsupportedCategory("Category:Kunark_Era"));
+            Check("Future and unimplemented quest categories are still excluded",
+                EqWikiQuestParser.IsOutOfEraWikitext("{{Velious Era}} walkthrough") &&
+                EqWikiQuestCatalog.IsUnsupportedCategory("Unimplemented_Quests"));
             Check("Classic quest ok",
                 !EqWikiQuestParser.IsOutOfEraWikitext("[[Category:Quests]] start in Freeport"));
+
+            const string greenmistQuest = """
+                {{Kunark Era}}
+                {| class="questTopTable"
+                ! ''' Start Zone: '''
+                | [[Cabilis|East Cabilis]]
+                |-
+                ! ''' Quest Giver: '''
+                | [[Arch Duke Xog]]
+                |}
+                == Rewards ==
+                <ul><li>{{:Greenmist}}</li></ul>
+                == Checklist ==
+                # Turn in [[Sarnak Whelp Head]]s to [[Arch Duke Xog]]
+                """;
+            var quest = EqWikiQuestParser.Parse("Crusader's Tests", greenmistQuest);
+            Check("Kunark quest details populate fields, numbered steps, and rewards",
+                quest.StartZone == "East Cabilis" && quest.QuestGiver == "Arch Duke Xog" &&
+                quest.ChecklistLines.Any(line => line.Contains("Turn in Sarnak Whelp Head", StringComparison.Ordinal)) &&
+                quest.SuggestedItems.Contains("Greenmist") && quest.SuggestedItems.Contains("Sarnak Whelp Head"));
+
+            var linkedQuests = EqWikiItemUses.ParseExplicitQuestLinks("""
+                {{Itempage
+                |relatedquests =
+
+                * [[Crusader's Tests|Crusaders of Greenmist]]
+                * [[Other_Quest]]
+
+                |dropsfrom =
+                * [[Not a quest]]
+                }}
+                """).ToArray();
+            Check("Multiline item quest fields link to canonical quest titles",
+                linkedQuests.SequenceEqual(["Crusader's Tests", "Other Quest"]));
+
+            var questCache = Path.Combine(dir, "catalog.json");
+            File.WriteAllText(questCache, JsonSerializer.Serialize(new QuestCatalogDocument
+            {
+                FetchedAtUtc = DateTime.UtcNow.AddDays(-2),
+                Titles = ["Cabilis Pale Ale (Cabilis)", "Cabilis Pale Ale (Firiona Vie)", "Crusader's Tests", "Quests"]
+            }));
+            var catalog = new EqWikiQuestCatalog(questCache);
+            catalog.LoadCached();
+            Check("Stale quest cache still suggests titles and does not silently pick between matches",
+                catalog.NeedsRefresh && catalog.Titles.Count == 3 && !catalog.TryResolveTitle("Cabilis Pale Ale", out _) &&
+                catalog.TryResolveTitle("crusader", out var exact) && exact == "Crusader's Tests");
 
             var lootWiki =
                 """
@@ -2669,363 +2808,99 @@ internal static class Program
         }
     }
 
-    private static void RunBisScoringTests()
+    private static async Task RunLiveWikiChecksAsync()
     {
-        const string fangol = """
-            MAGIC ITEM  LORE ITEM
-            Slot: PRIMARY
-            Skill: 2H Slashing  Atk Delay: 35  DMG: 29
-            STR: +3  DEX: +10  STA: +10  SV POISON: +5
-            Effect: Fangol's Breath (Combat, Casting Time: Instant) at Level 50
-            Class: WAR
-            """;
-        const string dagas = """
-            MAGIC ITEM  LORE ITEM
-            Slot: PRIMARY SECONDARY
-            Skill: 1H Slashing  Atk Delay: 21  DMG: 11
-            AC: 20  STR: +3  AGI: +2  HP: +100
-            Class: WAR
-            """;
-        const string serpent = """
-            MAGIC ITEM
-            Slot: PRIMARY SECONDARY
-            Skill: Piercing  Atk Delay: 27  DMG: 13
-            STR: +3
-            Class: ALL except CLR PAL DRU MNK SHM
-            """;
-        const string garduk = """
-            MAGIC ITEM  LORE ITEM
-            Slot: PRIMARY
-            Skill: Piercing  Atk Delay: 40  DMG: 23
-            WIS: +15  MANA: +75
-            Effect: Tagar's Insects (Combat, Casting Time: Instant)
-            Class: SHM
-            """;
-        const string rod = """
-            MAGIC ITEM  LORE ITEM
-            Slot: PRIMARY
-            Skill: 2H Blunt  Atk Delay: 45  DMG: 35
-            AC: 10  CHA: +15  INT: +15  MANA: +75
-            Effect: Rune III (Must Equip, Casting Time: Instant)
-            Class: ENC
-            """;
-
-        var fangolW = WeaponAt(fangol, "Fangol", twoHand: true, 10);
-        var dagasW = WeaponAt(dagas, "Dagas", twoHand: false, 10);
-        var serpentW = WeaponAt(serpent, "Serpent's Tooth", twoHand: false, 10);
-        var gardukW = WeaponAt(garduk, "Garduk", twoHand: false, 10);
-        var rodW = WeaponAt(rod, "Rod of the Protecting Winds", twoHand: true, 10);
-
-        Check("Fangol +10 DMG", fangolW.Dmg == 58, $"got {fangolW.Dmg}");
-        Check("Fangol +10 delay", fangolW.Delay == 35, $"got {fangolW.Delay}");
-        Check("Fangol swing ratio", Math.Abs(fangolW.SwingRatio - 58.0 / 35.0) < 0.0001, $"{fangolW.SwingRatio}");
-        Check("Mid-line Effect parse",
-            BisItemEffects.Parse("Slot: PRIMARY  DMG: 29  Effect: Fangol's Breath (Combat)  WT: 8.0").Kind
-            == BisProcKind.CombatDps);
-        Check("Fangol Breath hit 120", fangolW.Proc.EstimatedHit == 120, $"{fangolW.Proc.EstimatedHit}");
-        Check("Fangol proc ratio 120/300", Math.Abs(fangolW.ProcRatio - 0.4) < 0.0001, $"{fangolW.ProcRatio}");
-
-        Check("Insects is utility", gardukW.Proc.Kind == BisProcKind.CombatUtility, gardukW.Proc.Kind.ToString());
-        Check("Garduk proc adds 0", gardukW.ProcRatio == 0);
-        Check("Rune clicky not DPS", rodW.Proc.Kind == BisProcKind.Clicky, rodW.Proc.Kind.ToString());
-        Check("Rod proc adds 0", rodW.ProcRatio == 0);
-
-        const string ivandyr = """
-            MAGIC ITEM LORE ITEM
-            Slot: EAR Charges: 6 AC: 6 WIS: +6 INT: +6 HP: +6
-            Effect: Spirit Tap(Any Slot, Casting Time: Instant) WT: 0.1 Size: TINY
-            Class: ALL except DRU MNK BRD Race: ALL
-            """;
-        const string unchargedTap = """
-            Slot: EAR AC: 6 WIS: +6 INT: +6 HP: +6
-            Effect: Spirit Tap(Any Slot, Casting Time: Instant) WT: 0.1
-            """;
-        const string unlimitedTap = """
-            Slot: EAR Charges: Unlimited AC: 6
-            Effect: Spirit Tap (Any Slot, Casting Time: Instant)
-            """;
-        var ivandyrProc = BisItemEffects.Parse(ivandyr);
-        var ivandyrStats = EqWikiItemUpgrade.ParseStatValues(ivandyr);
-        var hoopWeights = BisGearScorer.MergeWeights("WAR", "SHM", "ENC", BisPlaystyle.DpsDots);
-        var hoopWithEffect = BisGearScorer.Score(ivandyrStats, hoopWeights, ["WAR", "SHM", "ENC"], ivandyrProc);
-        var hoopStatsOnly = BisGearScorer.Score(ivandyrStats, hoopWeights, ["WAR", "SHM", "ENC"]);
-        Check("Ivandyr has limited charges", BisItemEffects.HasLimitedCharges(ivandyr));
-        Check("Ivandyr Spirit Tap ignored", ivandyrProc.Kind == BisProcKind.None, ivandyrProc.Kind.ToString());
-        Check("Ivandyr score ignores Spirit Tap", Math.Abs(hoopWithEffect - hoopStatsOnly) < 0.01,
-            $"{hoopWithEffect} vs {hoopStatsOnly}");
-        Check("Ivandyr summary omits Spirit Tap",
-            !BisGearScorer.Summary(ivandyrStats, ivandyrProc).Contains("Spirit Tap", StringComparison.OrdinalIgnoreCase),
-            BisGearScorer.Summary(ivandyrStats, ivandyrProc));
-        Check("Uncharged Spirit Tap is a clicky, not combat DPS",
-            BisItemEffects.Parse(unchargedTap).Kind == BisProcKind.Clicky);
-        Check("Unlimited charges Spirit Tap is a clicky, not combat DPS",
-            BisItemEffects.Parse(unlimitedTap).Kind == BisProcKind.Clicky);
-        Check("Damage-named Must Equip is clicky",
-            BisItemEffects.Parse("Effect: Firestrike (Must Equip, Casting Time: Instant)").Kind == BisProcKind.Clicky);
-        Check("Charged Fangol Breath ignored",
-            BisItemEffects.Parse("Charges: 5\nEffect: Fangol's Breath (Combat)").Kind == BisProcKind.None);
-
-        var fangolOut = fangolW.MeleeOutput;
-        var dwGarduk = BisMeleeMath.DualWieldOutput(gardukW, dagasW);
-        var dwDagasSerpent = BisMeleeMath.DualWieldOutput(dagasW, serpentW);
-        var expectedGardukDw = (46.0 / 40.0) + 0.5 * (22.0 / 40.0);
-        Check("Garduk+Dagas DW math", Math.Abs(dwGarduk - expectedGardukDw) < 0.0001,
-            $"{dwGarduk} vs {expectedGardukDw}");
-        Check("Fangol+proc beats Garduk+Dagas", fangolOut > dwGarduk,
-            $"{fangolOut:0.000} vs {dwGarduk:0.000}");
-        Check("Fangol+proc beats Dagas+Serpent", fangolOut > dwDagasSerpent,
-            $"{fangolOut:0.000} vs {dwDagasSerpent:0.000}");
-        Check("Prefer 2H Fangol vs Garduk+Dagas", BisMeleeMath.PreferTwoHand(fangolW, gardukW, dagasW));
-        Check("Prefer 2H Fangol vs Dagas+Serpent", BisMeleeMath.PreferTwoHand(fangolW, dagasW, serpentW));
-        Check("Fangol beats Rod on melee", fangolOut > rodW.MeleeOutput,
-            $"{fangolOut:0.000} vs {rodW.MeleeOutput:0.000}");
-
-        Check("Haste cap 75 at 50", BisGearScorer.EffectiveHaste(200, monkUncapped: false) == 75);
-        Check("Monk haste cap 85", BisGearScorer.EffectiveHaste(200, monkUncapped: true) == 85);
-        Check("FBSS 21 is under cap", BisGearScorer.EffectiveHaste(21, monkUncapped: false) == 21);
-
-        Check("WAR STA 4.5 HP at 50", BisGearScorer.StaToHp("WAR") == 4.5);
-        Check("ENC STA 2.0 HP at 50", BisGearScorer.StaToHp("ENC") == 2.0);
-        Check("Combo uses WAR STA rate", BisGearScorer.BestStaToHp(["WAR", "SHM", "ENC"]) == 4.5);
-
-        var tankWeights = BisGearScorer.MergeWeights("WAR", "SHM", "ENC", BisPlaystyle.Tank);
-        var tenHp = BisGearScorer.Score(new Dictionary<string, double> { ["HP"] = 10 }, tankWeights, ["WAR", "SHM", "ENC"]);
-        var tenSta = BisGearScorer.Score(new Dictionary<string, double> { ["STA"] = 10 }, tankWeights, ["WAR", "SHM", "ENC"]);
-        Check("WAR tank 10 STA > 10 HP", tenSta > tenHp, $"{tenSta:0} vs {tenHp:0}");
-        Check("WAR tank 10 STA = 45 HP", Math.Abs(tenSta - tenHp * 4.5) < 0.01, $"{tenSta} vs {tenHp * 4.5}");
-
-        var dotWeights = BisGearScorer.MergeWeights("WAR", "SHM", "ENC", BisPlaystyle.DpsDotsOnly);
-        var tenWis = BisGearScorer.Score(new Dictionary<string, double> { ["WIS"] = 10 }, dotWeights, ["WAR", "SHM", "ENC"]);
-        var wisAsMana = BisGearScorer.Score(
-            new Dictionary<string, double> { ["MANA"] = 10 * BisGearScorer.ManaPerPrimaryStatAt50 },
-            dotWeights, ["WAR", "SHM", "ENC"]);
-        Check("DoT WIS converts to mana", Math.Abs(tenWis - wisAsMana) < 0.01, $"{tenWis} vs {wisAsMana}");
-
-        var shieldItem = new BisCachedItem
+        var root = Directory.CreateTempSubdirectory("eqdm-wiki-");
+        try
         {
-            Title = "Bladestopper",
-            BaseStats = "Slot: SECONDARY\nAC: 30\nClass: WAR",
-            SlotLine = "Slot: SECONDARY",
-            ClassLine = "Class: WAR"
-        };
-        var shieldStats = EqWikiItemUpgrade.ParseStatValues(shieldItem.BaseStats);
-        Check("Bladestopper is a shield", BisGearCatalog.IsShield(shieldItem, shieldStats));
-        Check("Dagas is not a shield",
-            !BisGearCatalog.IsShield(new BisCachedItem
-            {
-                Title = "Dagas",
-                BaseStats = dagas,
-                SlotLine = "Slot: PRIMARY SECONDARY",
-                ClassLine = "Class: WAR"
-            }, StatsAt(dagas, 0)));
+            var catalog = new EqWikiQuestCatalog(Path.Combine(root.FullName, "quests.json"));
+            var catalogTask = catalog.RefreshAsync();
+            var quests = new QuestTrackerViewModel { SearchText = "Crusader's Tests" };
+            await quests.LoadSelectedSearchAsync();
+            Check("Quest Tracker opens an exact Kunark title without a local catalog",
+                quests.SelectedQuest is { Title: "Crusader's Tests", StartZone: "East Cabilis" } &&
+                quests.ChecklistLines.Any(line => line.Contains("Sarnak Whelp Head", StringComparison.Ordinal)) &&
+                quests.SuggestedItems.Any(item => item.Name == "Greenmist"), quests.StatusText);
+            quests.SearchText = "Cabilis Pale Ale (Cabilis)";
+            await quests.LoadSelectedSearchAsync();
+            Check("Quest Tracker populates Grype's walkthrough and ale",
+                quests.SelectedQuest is { QuestGiver: "Grype" } && quests.ChecklistLines.Count > 0 &&
+                quests.SuggestedItems.Any(item => item.Name == "Cabilis Pale Ale"), quests.StatusText);
+            const string raidKey = "Sebilis and Veeshan's Peak Key Quest";
+            quests.SearchText = raidKey;
+            await quests.LoadSelectedSearchAsync();
+            Check("The Kunark raid key quest shows both its steps and parts",
+                quests.SelectedQuest is { Title: raidKey, QuestGiver: "Emperor Ganak" } &&
+                quests.ChecklistLines.Any(line => line.Contains("Collect Runic Golem Core", StringComparison.Ordinal)) &&
+                quests.SuggestedItems.Any(item => item.Name == "Runic Golem Core") &&
+                quests.SuggestedItems.Any(item => item.Name == "Blackened Crystal Heart"), quests.StatusText);
+            quests.SearchText = "Circlet of Shadow";
+            await quests.LoadSelectedSearchAsync();
+            Check("Item pages do not appear as quests on exact lookup",
+                quests.StatusText.Contains("not a quest", StringComparison.OrdinalIgnoreCase), quests.StatusText);
 
-        var meleeWeights = BisGearScorer.WeaponWeights(
-            BisGearScorer.MergeWeights("WAR", "SHM", "ENC", BisPlaystyle.Dps), BisPlaystyle.Dps);
-        Check("Melee INT weight ~0", meleeWeights.GetValueOrDefault("INT") < 0.5,
-            $"{meleeWeights.GetValueOrDefault("INT")}");
-        Check("Melee MANA weight ~0", meleeWeights.GetValueOrDefault("MANA") < 0.5,
-            $"{meleeWeights.GetValueOrDefault("MANA")}");
+            var items = new ItemsViewModel { SearchText = "Severely Damaged Dragon Head Hilt" };
+            await items.SearchAsync();
+            Check("Items searches the live wiki for the Kunark hilt",
+                items.SearchResults.Contains("Severely Damaged Dragon Head Hilt"), items.StatusText);
+            await items.SelectResultAsync("Severely Damaged Dragon Head Hilt");
+            Check("Hilt stats and quest link populate in Items",
+                items.DisplayStats.Contains("WT: 0.5", StringComparison.Ordinal) &&
+                items.QuestUses.Any(link => link.Name == "Warrior Epic Quest"), items.StatusText);
+            items.SearchText = "Greenmist";
+            await items.SearchAsync();
+            Check("Greenmist is returned by live search", items.SearchResults.Contains("Greenmist"), items.StatusText);
+            await items.SelectResultAsync("Greenmist");
+            Check("Greenmist stats and quest link populate in Items",
+                items.DisplayStats.Contains("Atk Delay: 22", StringComparison.Ordinal) &&
+                items.QuestUses.Any(link => link.Name == "Crusader's Tests"), items.StatusText);
+            const string heart = "Blackened Crystal Heart";
+            items.SearchText = heart;
+            await items.SearchAsync();
+            Check("New Kunark item shows without an app-side catalog update",
+                items.SearchResults.Contains(heart), items.StatusText);
+            await items.SelectResultAsync(heart);
+            Check("New Kunark item loads stats and links back to the raid key quest",
+                items.DisplayStats.Contains("NO TRADE QUEST", StringComparison.OrdinalIgnoreCase) &&
+                items.QuestUses.Any(link => link.Name == raidKey), items.StatusText);
 
-        var fangolStats = StatsAt(fangol, 10);
-        var rodStats = StatsAt(rod, 10);
-        var fangolScore = BisGearScorer.Score(fangolStats, meleeWeights, ["WAR", "SHM", "ENC"], fangolW.Proc);
-        var rodScore = BisGearScorer.Score(rodStats, meleeWeights, ["WAR", "SHM", "ENC"], rodW.Proc);
-        Check("Fangol weapon score > Rod", fangolScore > rodScore, $"{fangolScore:0} vs {rodScore:0}");
+            const string jagged = "Jagged Blade of War";
+            items.SearchText = jagged + " +11";
+            await items.SearchAsync();
+            await items.SelectResultAsync(jagged);
+            Check("Jagged Blade of War +11 opens the correct item and an explicitly estimated preview",
+                items.SearchResults.Contains(jagged) && items.SelectedTierChoice?.Tier == 11 &&
+                items.DisplayStats.Contains("DMG: +75", StringComparison.Ordinal) &&
+                items.DisplayStats.Contains("Atk Delay: 41", StringComparison.Ordinal) &&
+                items.UpgradeSummary.Contains("estimated", StringComparison.OrdinalIgnoreCase) && items.ShowHeroicBonus,
+                items.DisplayStats);
+            items.HeroicTooltipInput = "STR +4, STA +3, INT -1";
+            Check("Entered heroic values are displayed as such and are not added into regular stats",
+                items.HeroicBonusText.Contains("hSTR +4", StringComparison.Ordinal) &&
+                items.HeroicBonusText.Contains("hINT -1", StringComparison.Ordinal) &&
+                items.DisplayStats.Contains("STR: +42", StringComparison.Ordinal));
+            await items.SelectResultAsync("Winged Death +11");
+            Check("A live Wiki spell shows the rank XI DoT, keeps rank X mana, and hides the gear-only panel",
+                items.DisplayStats.Contains("Mana: 280", StringComparison.Ordinal) &&
+                items.DisplayStats.Contains("Decrease Hitpoints by 190 per tick", StringComparison.Ordinal) &&
+                items.DisplayStats.Contains("Duration: 93 sec", StringComparison.Ordinal) &&
+                items.DisplayStats.Contains("Druid 48 (base 53)", StringComparison.Ordinal) &&
+                !items.ShowHeroicBonus, items.DisplayStats);
+            await items.SelectResultAsync(jagged);
+            Check("Heroic input does not leak to other items, and is retained for the original item",
+                items.HeroicTooltipInput == "STR +4, STA +3, INT -1");
 
-        var dagasStats = StatsAt(dagas, 10);
-        var dagasScore = BisGearScorer.Score(dagasStats, meleeWeights, ["WAR", "SHM", "ENC"]);
-        Check("Dagas HP does not beat Fangol weapon score", fangolScore > dagasScore,
-            $"{fangolScore:0} vs {dagasScore:0}");
-
-        Check("AC hard cap 350 at 50 for WAR", BisGearScorer.AcHardCap("WAR") == 350);
-        Check("AC hard cap 350 at 50 for ENC", BisGearScorer.AcHardCap("ENC") == 350);
-        Check("AC hard cap 350 at 50 for PAL", BisGearScorer.AcHardCap("PAL") == 350);
-        Check("WAR hard cap 430 above 50", BisGearScorer.AcHardCap("WAR", 51) == 430);
-        Check("PAL hard cap 403 above 50", BisGearScorer.AcHardCap("PAL", 51) == 403);
-        Check("Combo hard cap 350 at 50", BisGearScorer.AcHardCap(["WAR", "SHM", "ENC"]) == 350);
-        Check("Hard cap over-cap return is 0", BisGearScorer.AcOverCapReturn("WAR") == 0);
-        Check("Iksar +35 at 50", BisGearScorer.IksarAcBonus(50) == 35);
-        Check("Anti-twink 325 at 50", BisGearScorer.AntiTwinkWornAcCap(50) == 325);
-        Check("Worn AC floor is 263 at 50", BisGearScorer.WornAcFloor(["WAR", "SHM", "ENC"]) == 263);
-        Check("AC under hard cap is full", BisGearScorer.EffectiveAc(40, "WAR") == 40);
-        Check("AC over hard cap is unused", BisGearScorer.EffectiveAc(400, "WAR") == 350);
-
-        Check("WAR is plate", BisGearScorer.IsPlateClass("WAR"));
-        Check("ENC is not plate", !BisGearScorer.IsPlateClass("ENC"));
-        Check("WAR/SHM/ENC is a plate combo", BisGearScorer.HasPlateClass(["WAR", "SHM", "ENC"]));
-        Check("ENC/MAG/WIZ is not a plate combo", !BisGearScorer.HasPlateClass(["ENC", "MAG", "WIZ"]));
-
-        var plateArmor = BisGearScorer.MergeWeights("WAR", "SHM", "ENC", BisPlaystyle.DpsDots);
-        var clothArmor = BisGearScorer.MergeWeights("ENC", "MAG", "WIZ", BisPlaystyle.DpsDots);
-        Check("Plate combo AC weight > cloth combo",
-            plateArmor.GetValueOrDefault("AC") > clothArmor.GetValueOrDefault("AC"));
-
-        var swap = BisGearScorer.BestPlateAcSwap(10, 100, uniqueHaste: 0,
-            [
-                new("Low AC", 12, 99, false, 0),
-                new("High AC cheap", 40, 80, false, 0),
-                new("Tiny AC", 11, 100, false, 0)
-            ],
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase));
-        Check("Plate AC swap prefers efficient AC gain", swap?.Name == "High AC cheap", swap?.Name);
-
-        var loreBlocked = BisGearScorer.BestPlateAcSwap(10, 100, 0,
-            [new("Taken", 50, 90, true, 0)],
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Taken" });
-        Check("Plate AC swap skips used lore", loreBlocked is null);
-
-        var dotsWeapons = BisGearScorer.WeaponWeights(plateArmor, BisPlaystyle.DpsDots);
-        var dagasDots = BisGearScorer.Score(dagasStats, dotsWeapons, ["WAR", "SHM", "ENC"]);
-        var fangolDots = BisGearScorer.Score(fangolStats, dotsWeapons, ["WAR", "SHM", "ENC"], fangolW.Proc);
-        Check("Plate AC floor does not make Dagas beat Fangol on weapons",
-            fangolDots > dagasDots, $"{fangolDots:0} vs {dagasDots:0}");
-
-        const string fangOfWolf = """
-            MAGIC ITEM
-            Slot: EAR PRIMARY SECONDARY
-            Skill: Piercing  Atk Delay: 26  DMG: 10
-            Ratio: (0.38)
-            BACKSTAB: 5
-            WT: 0.3 Size: MEDIUM
-            Class: WAR ROG SHM
-            Race: ALL
-            """;
-        var fangStats = EqWikiItemUpgrade.ParseStatValues(fangOfWolf);
-        var earWeights = BisGearScorer.NonWeaponWeights(
-            BisGearScorer.MergeWeights("WAR", "SHM", "ENC", BisPlaystyle.Dps));
-        var earScore = BisGearScorer.Score(BisGearScorer.WithoutWeaponOffense(fangStats), earWeights,
-            ["WAR", "SHM", "ENC"]);
-        var handWeights = BisGearScorer.WeaponWeights(
-            BisGearScorer.MergeWeights("WAR", "SHM", "ENC", BisPlaystyle.Dps), BisPlaystyle.Dps);
-        var handScore = BisGearScorer.Score(fangStats, handWeights, ["WAR", "SHM", "ENC"]);
-        Check("Fang of the Wolf has weapon ratio", fangStats.GetValueOrDefault("RATIO") > 0);
-        Check("Fang of the Wolf scores 0 as jewelry", earScore <= 0, $"{earScore}");
-        Check("Fang of the Wolf scores as a weapon", handScore > 0, $"{handScore}");
-
-        var parser = new LogLineParser("Sayser");
-        Check("Fangol Breath log parses",
-            parser.TryParse(
-                "[Thu Aug 13 18:22:22 2026] You hit Magi P`tasa for 120 points of poison damage by Fangol's Breath.",
-                out var fangolLine) &&
-            fangolLine?.Damage is not null &&
-            fangolLine.Damage.Ability == "Fangol's Breath" &&
-            fangolLine.Damage.Amount == 120 &&
-            fangolLine.Damage.Category == DamageCategory.Spell &&
-            fangolLine.Damage.Source == "Sayser",
-            fangolLine?.Damage is null
-                ? "no damage"
-                : $"{fangolLine.Damage.Ability}/{fangolLine.Damage.Amount}/{fangolLine.Damage.Category}");
-
-        Check("Fangol Breath critical parses",
-            parser.TryParse(
-                "[Thu Aug 13 18:27:53 2026] You hit Avatar of Abhorrence for 150 points of poison damage by Fangol's Breath. (Critical)",
-                out var critLine) &&
-            critLine?.Damage is { Amount: 150, IsCritical: true });
-
-        var group = new GroupStateTracker("Sayser");
-        var encounter = new EncounterTracker("Sayser");
-        var stamp = DateTime.Parse("2026-08-13T18:22:20", CultureInfo.InvariantCulture);
-        encounter.Process(new DamageEvent(stamp, "Sayser", "Magi P`tasa", 200, "Slash", DamageCategory.Melee, false),
-            group);
-        encounter.Process(fangolLine!.Damage!, group);
-        var sayser = encounter.CreateCombatantArray().First(c => c.Name == "Sayser");
-        var breath = sayser.Abilities.Values.FirstOrDefault(a =>
-            a.Name.Equals("Fangol's Breath", StringComparison.OrdinalIgnoreCase));
-        Check("Fangol Breath credited to DPS", breath is { Damage: 120, Hits: 1 },
-            breath is null ? "missing" : $"{breath.Damage}/{breath.Hits}");
-        Check("Fangol Breath credited as proc", breath is { ProcHits: 1, ProcDamage: 120 },
-            breath is null ? "missing" : $"{breath.ProcHits}/{breath.ProcDamage}");
-
-        var venomStamp = DateTime.Parse("2026-08-24T06:45:00", CultureInfo.InvariantCulture);
-        var venomGroup = new GroupStateTracker("Sayser");
-        var venomEncounter = new EncounterTracker("Sayser") { EncounterTimeout = TimeSpan.FromSeconds(10) };
-        venomEncounter.Process(
-            new DamageEvent(venomStamp, "Sayser", "a rat", 40, "Slash", DamageCategory.Melee, false),
-            venomGroup);
-        venomEncounter.ProcessMessage(venomStamp.AddSeconds(12), "You begin casting Venom of the Snake.");
-        venomEncounter.Process(
-            new DamageEvent(venomStamp.AddSeconds(14), "Sayser", "an ire ghast", 35, "Venom of the Snake",
-                DamageCategory.Spell, false),
-            venomGroup);
-        var venomAbility = venomEncounter.CreateCombatantArray()
-            .First(c => c.Name == "Sayser")
-            .Abilities.Values.FirstOrDefault(a =>
-                a.Name.Equals("Venom of the Snake", StringComparison.OrdinalIgnoreCase));
-        Check("Cast spell is not a proc after fight reset",
-            venomAbility is { Damage: 35, Hits: 1, ProcHits: 0, ProcDamage: 0 },
-            venomAbility is null
-                ? "missing"
-                : $"{venomAbility.ProcHits}/{venomAbility.ProcDamage}/{venomAbility.Damage}");
-
-        var petGroup = new GroupStateTracker("Sayser");
-        var petEncounter = new EncounterTracker("Sayser");
-        var petStamp = venomStamp.AddMinutes(1);
-        petGroup.Process("You summon a guardian spirit.", petStamp);
-        var petBind = petGroup.Process("Varer begins casting Inner Fire.", petStamp.AddSeconds(1));
-        petEncounter.ApplyGroupChange(petBind);
-        petEncounter.Process(
-            new DamageEvent(petStamp.AddSeconds(2), "Sayser", "a golem", 50, "Slash", DamageCategory.Melee, false),
-            petGroup);
-        petEncounter.ProcessMessage(petStamp.AddSeconds(3), "Varer begins casting Venom of the Snake.");
-        petEncounter.Process(
-            new DamageEvent(petStamp.AddSeconds(5), "Varer", "a golem", 33, "Venom of the Snake",
-                DamageCategory.Spell, false),
-            petGroup);
-        var petVenom = petEncounter.CreateCombatantArray()
-            .First(c => c.Name.Equals("Varer", StringComparison.OrdinalIgnoreCase))
-            .Abilities.Values.FirstOrDefault(a =>
-                a.Name.Equals("Venom of the Snake", StringComparison.OrdinalIgnoreCase));
-        Check("Pet cast spell is not a proc",
-            petVenom is { Damage: 33, Hits: 1, ProcHits: 0, ProcDamage: 0 },
-            petVenom is null ? "missing" : $"{petVenom.ProcHits}/{petVenom.ProcDamage}/{petVenom.Damage}");
-
-        const string stonemelder = """
-            MAGIC ITEM LORE ITEM
-            Slot: EAR
-            AC: 18
-            DEX: -35
-            AGI: -35
-            WT: 0.1 Size: TINY
-            Class: ALL
-            Race: ALL
-            """;
-        const string fishboneEar = """
-            MAGIC ITEM LORE ITEM
-            Slot: EAR
-            DEX: +3
-            Effect: Enduring Breath (Worn)
-            WT: 0.1 Size: TINY
-            Class: ALL
-            """;
-        var stoneStats = EqWikiItemUpgrade.ParseStatValues(stonemelder);
-        var fishEarStats = EqWikiItemUpgrade.ParseStatValues(fishboneEar);
-        Check("Parses negative DEX", stoneStats.GetValueOrDefault("DEX") == -35, $"{stoneStats.GetValueOrDefault("DEX")}");
-        Check("Parses negative AGI", stoneStats.GetValueOrDefault("AGI") == -35, $"{stoneStats.GetValueOrDefault("AGI")}");
-        var meleeEarWeights = BisGearScorer.NonWeaponWeights(
-            BisGearScorer.MergeWeights("WAR", "SHM", "ENC", BisPlaystyle.Dps));
-        var stoneScore = BisGearScorer.Score(stoneStats, meleeEarWeights, ["WAR", "SHM", "ENC"]);
-        var fishEarScore = BisGearScorer.Score(fishEarStats, meleeEarWeights, ["WAR", "SHM", "ENC"]);
-        Check("Stonemelder Melee DPS score is negative", stoneScore < 0, $"{stoneScore}");
-        Check("Fishbone beats Stonemelder for Melee DPS ears", fishEarScore > stoneScore,
-            $"{fishEarScore} vs {stoneScore}");
-        Check("Stonemelder would be excluded from BiS picks", stoneScore <= 0);
-
-        const string multiResist = """
-            Slot: FINGER
-            AC: 5
-            SV FIRE: +10
-            SV COLD: +8
-            SV MAGIC: +7
-            Class: ALL
-            """;
-        var resistStats = EqWikiItemUpgrade.ParseStatValues(multiResist);
-        Check("Multi-resist SV sums", resistStats.GetValueOrDefault("SV") == 25,
-            $"{resistStats.GetValueOrDefault("SV")}");
-
-        Check("Empty SlotLine does not fit",
-            !BisGearCatalog.FitsSlot(new BisCachedItem { Title = "Bad", SlotLine = "" }, "Category:Head"));
-        Check("EAR SlotLine fits Ear category",
-            BisGearCatalog.FitsSlot(new BisCachedItem { Title = "Ear", SlotLine = "Slot: EAR" }, "Category:Ear"));
+            var (ok, error) = await catalogTask;
+            Check("Catalog refresh includes Kunark quests and quest subcategories",
+                ok && catalog.Titles.Contains("Crusader's Tests") && catalog.Titles.Contains("Monk Shackle Quests") &&
+                catalog.Titles.Contains("Testament of Vanear Quest") && !catalog.Titles.Contains("10th Coldain Ring Quest"),
+                error ?? $"{catalog.Titles.Count} quests");
+            Console.WriteLine($"Wiki catalog: {catalog.Titles.Count} supported quest titles");
+        }
+        finally
+        {
+            root.Delete(recursive: true);
+        }
     }
 
     private static void RunEqWikiItemSourceTests()
@@ -3136,6 +3011,20 @@ internal static class Program
         Check("Regen parse keys",
             kejaarStats.GetValueOrDefault("HPREGEN") == 12 &&
             kejaarStats.GetValueOrDefault("MANAREGEN") == 12);
+        const string blade = "Slot: PRIMARY\nDMG: 36  Atk Delay: 41\nSTR: +20 STA: +15 Heroic STA: +3 hINT: -2";
+        var blade11 = EqWikiItemUpgrade.ApplyTier(blade, 11);
+        Check("Rank XI scales regular stats, preserves heroic attributes and recomputes ratio",
+            blade11.Contains("DMG: +75  Atk Delay: 41", StringComparison.Ordinal) &&
+            blade11.Contains("STR: +42 STA: +31 Heroic STA: +3 hINT: -2", StringComparison.Ordinal) &&
+            blade11.Contains("Ratio: 1.829", StringComparison.Ordinal), blade11);
+        Check("Heroic input handles signed, zero, and separate item attributes",
+            EqWikiItemUpgrade.TryFormatHeroicBonuses("STR +3, hINT: -2; STA 0", out var heroic) &&
+            heroic == "hSTR +3  ·  hINT -2  ·  hSTA 0" &&
+            !EqWikiItemUpgrade.TryFormatHeroicBonuses("STR +3, hSTR +2", out _) &&
+            !EqWikiItemUpgrade.TryFormatHeroicBonuses("HP +10", out _));
+        Check("Both item-preview surfaces can select +11",
+            new ItemsViewModel { UpgradeTier = 11 }.SelectedTierChoice is { Tier: 11, Label: "+11" } &&
+            new SkyTrackerViewModel { UpgradeTier = 11 }.UpgradeTierLabel == "+11");
 
         const string jasinth = """
             {{Spellpagesmart|
@@ -3179,6 +3068,7 @@ internal static class Program
             {{SpellSlotRow | 3 | Decrease Current Hit Points by 351 per Tick }}
             | skill = Conjuration
             | mana = 409
+            | endurance_cost = 50
             | casting_time = 3
             | recast_time = 1.5
             | duration = 36 Sec
@@ -3197,18 +3087,17 @@ internal static class Program
             bolt10.Contains("by 456", StringComparison.Ordinal) &&
             bolt10.Contains("Poison (-150)", StringComparison.Ordinal),
             bolt10);
+        var bolt11 = EqWikiSpellPage.Format(boltSpell!, 11);
+        Check("Rank XI retains X's costs while continuing cast, duration, damage, and resist scaling",
+            bolt11.Contains("Mana: 327", StringComparison.Ordinal) &&
+            bolt11.Contains("Endurance: 40", StringComparison.Ordinal) &&
+            bolt11.Contains("Cast: 1.68s", StringComparison.Ordinal) &&
+            bolt11.Contains("Shaman 44 (base 49)", StringComparison.Ordinal) &&
+            bolt11.Contains("Duration: 56 sec", StringComparison.Ordinal) &&
+            bolt11.Contains("Decrease Current Hit Points by 466 per Tick", StringComparison.Ordinal) &&
+            bolt11.Contains("Poison (-165)", StringComparison.Ordinal) &&
+            bolt11.Contains("Increase Poison Counter by 10", StringComparison.Ordinal), bolt11);
     }
-
-    private static BisMeleeMath.Weapon WeaponAt(string baseStats, string name, bool twoHand, int tier)
-    {
-        var scaled = EqWikiItemUpgrade.ApplyTier(baseStats, tier);
-        var stats = EqWikiItemUpgrade.ParseStatValues(scaled);
-        var proc = BisItemEffects.Parse(scaled);
-        return BisMeleeMath.FromStats(name, stats, twoHand, proc);
-    }
-
-    private static Dictionary<string, double> StatsAt(string baseStats, int tier) =>
-        EqWikiItemUpgrade.ParseStatValues(EqWikiItemUpgrade.ApplyTier(baseStats, tier));
 
     private static string MakeEqlSpellLine(int id, string name, int castMs, int formula, int duration, int icon,
         int eqlSkill = 41, int bard107 = 0, int bard108 = 0)
@@ -3221,7 +3110,7 @@ internal static class Program
         fields[11] = formula.ToString(CultureInfo.InvariantCulture);
         fields[12] = duration.ToString(CultureInfo.InvariantCulture);
         fields[30] = eqlSkill.ToString(CultureInfo.InvariantCulture);
-        fields[75] = icon.ToString(CultureInfo.InvariantCulture);
+        fields[76] = icon.ToString(CultureInfo.InvariantCulture);
         fields[107] = bard107.ToString(CultureInfo.InvariantCulture);
         fields[108] = bard108.ToString(CultureInfo.InvariantCulture);
         return string.Join('^', fields);
@@ -3237,10 +3126,247 @@ internal static class Program
         fields[8] = castMs.ToString(CultureInfo.InvariantCulture);
         fields[11] = formula.ToString(CultureInfo.InvariantCulture);
         fields[12] = duration.ToString(CultureInfo.InvariantCulture);
-        fields[75] = icon.ToString(CultureInfo.InvariantCulture);
+        fields[76] = icon.ToString(CultureInfo.InvariantCulture);
         fields[100] = skill.ToString(CultureInfo.InvariantCulture);
         fields[111] = bardLevel.ToString(CultureInfo.InvariantCulture);
         return string.Join('^', fields);
+    }
+
+    private static void RunFightStatsAndRecastTests()
+    {
+        Check("History keeps one hundred fights", MainViewModel.HistoryLimit == 100);
+        var summed = FightStats.SumDamageBySecond([[40L], [10L, 20L]]);
+        Check("Fight timeline sums each second",
+            summed.Count == 2 && summed[0] == 50 && summed[1] == 20,
+            string.Join(",", summed));
+        Check("Average of the last fights",
+            FightStats.FormatRecentAverage([100, 300]) == "Avg of last 2: 200 DPS" &&
+            FightStats.FormatRecentAverage([]) == "Avg of last 10: —");
+
+        var source = new CombatantAggregate("Sayser") { Damage = 100 };
+        var rat = new TargetAggregate("a rat") { Damage = 40 };
+        rat.Abilities["Punch"] = new AbilityAggregate("Punch") { Hits = 2, Damage = 40 };
+        source.Targets["a rat"] = rat;
+        source.Targets["a bat"] = new TargetAggregate("a bat") { Damage = 60 };
+        var onlyRat = EncounterSplit.ForEnemy(source, "a rat");
+        Check("Split keeps one enemy's damage",
+            onlyRat.Damage == 40 && onlyRat.Hits == 2 && EncounterSplit.ForEnemy(source, "a bat").Damage == 60);
+
+        var t = new DateTime(2026, 12, 9, 12, 0, 0);
+        var encounter = new EncounterTracker("Sayser");
+        var group = new GroupStateTracker("Sayser");
+        encounter.Process(new DamageEvent(t, "Sayser", "a rat", 10, "Punch", DamageCategory.Melee, false), group);
+        encounter.Process(new DamageEvent(t.AddSeconds(1), "Sayser", "a bat", 10, "Punch", DamageCategory.Melee, false), group);
+        encounter.ProcessMessage(t.AddSeconds(2), "You have slain a rat!");
+        encounter.FinalizeIfInactive(t.AddSeconds(10));
+        Check("Killing one mob keeps the pull open", !encounter.IsFinalized);
+        encounter.ProcessMessage(t.AddSeconds(11), "You have slain a bat!");
+        encounter.FinalizeIfInactive(t.AddSeconds(11) + encounter.KillCompletionGrace);
+        Check("Pull closes after the last mob", encounter.IsFinalized);
+
+        var spellsPath = Path.Combine(Path.GetTempPath(), "eqdm-spells-" + Guid.NewGuid().ToString("N") + ".txt");
+        var fields = new string[11];
+        for (var i = 0; i < fields.Length; i++) fields[i] = "0";
+        fields[1] = "Complete Heal";
+        fields[8] = "10000";
+        fields[10] = "10000";
+        var completeHeal = string.Join('^', fields);
+        fields[1] = "Lay on Hands";
+        fields[10] = "4200000";
+        var layOnHands = string.Join('^', fields);
+        fields[1] = "Lay on Hands IX";
+        fields[10] = "0";
+        var layOnHandsIx = string.Join('^', fields);
+        fields[1] = "Boltran's Agacerie";
+        fields[10] = "1500";
+        var boltran = string.Join('^', fields);
+        fields[1] = "Boltran's Agacerie X";
+        fields[10] = "0";
+        var boltranX = string.Join('^', fields);
+        File.WriteAllLines(spellsPath, [completeHeal, layOnHands, layOnHandsIx, boltran, boltranX]);
+        var table = RecastTable.Load(spellsPath);
+        Check("Recast column is field 10", Math.Abs(table.SecondsFor("Complete Heal") - 10) < 0.01);
+        Check("A known zero-recast rank does not inherit the 70-minute base spell cooldown",
+            table.SecondsFor("Lay on Hands") == 4200 && table.SecondsFor("Lay on Hands IX") == 0);
+        Check("A backtick in the log still matches a rank's exact recast",
+            table.SecondsFor("Boltran's Agacerie") == 1.5 && table.SecondsFor("Boltran`s Agacerie X") == 0);
+        var recast = new RecastTracker();
+        var castAt = DateTime.Now;
+        recast.Observe(castAt.AddMinutes(-5), "You begin casting Complete Heal.", table);
+        Check("Old casts do not open a recast bar", recast.Bars.Count == 0);
+        recast.Observe(castAt, "You begin casting Complete Heal.", table);
+        Check("Begin casting opens a recast bar", recast.Bars.Count == 1 && recast.Bars[0].TotalSeconds == 10);
+        recast.Observe(castAt, "Your spell fizzles!", table);
+        Check("Fizzle clears the recast bar", recast.Bars.Count == 0);
+        recast.Observe(castAt, "You begin casting Complete Heal XI.", table, castAt);
+        recast.Observe(castAt.AddSeconds(1), "Your Complete Heal spell fizzles!", table, castAt);
+        Check("A named fizzle clears the matching ranked recast", recast.Bars.Count == 0);
+        recast.Observe(castAt, "You begin casting Complete Heal.", table, castAt);
+        recast.Observe(castAt.AddSeconds(1), "You begin casting Untracked Spell.", table, castAt);
+        recast.Observe(castAt.AddSeconds(2), "Your spell fizzles!", table, castAt);
+        Check("Fizzling a cast without a bar does not remove a previous bar", recast.Bars.Count == 1);
+        recast.Reset();
+        Check("Switching logs clears outstanding recasts", recast.Bars.Count == 0);
+        recast.Observe(castAt, "You begin casting Complete Heal.", table);
+        recast.Tick(castAt.AddSeconds(11));
+        Check("Recast bar ends when the timer does", recast.Bars.Count == 0);
+        File.Delete(spellsPath);
+
+        var sky = SkyInventoryDump.Parse(string.Join('\n',
+        [
+            "Location\tName\tID\tCount\tSlots",
+            "Head-Slot7\tMane Attraction (Exaltation)\t12254\t1\t10",
+            "General 1\tSilver Hoop\t1\t1\t0",
+            "KeyRing\tName\tID"
+        ]));
+        Check("Sky scan still skips exaltations",
+            sky.Piles.ContainsKey("Silver Hoop") &&
+            !sky.Piles.Keys.Any(name => name.Contains("Exaltation", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private static void RunRaidTrackerTests()
+    {
+        var root = Directory.CreateTempSubdirectory("eqdm-raid-");
+        try
+        {
+            var file = Path.Combine(root.FullName, "raid.json");
+            var log = Path.Combine(root.FullName, "eqlog_Sayser_halas.txt");
+            var at = new DateTime(2026, 12, 9, 20, 0, 0);
+            File.WriteAllText(file, JsonSerializer.Serialize(new[] { new RaidKill("Innoruuk", at, 4, "Solo") }));
+            var tracker = new RaidLockouts("Sayser", "Halas", file);
+            Check("Legacy clears are not assigned to a character on load", !tracker.Kills.Any());
+            Check("Karnor's Castle and Veeshan's Peak final bosses are in the raid catalog",
+                RaidCatalog.TryFindBoss("Drusella Sathir", out var drusella) && drusella.Boss.WeeklyLoot &&
+                RaidCatalog.TryFindBoss("Phara Dar", out var phara) && phara.Area.Era == "Kunark");
+
+            var names = new[] { "", " 1 (Awakened)", " 2 (Adaptive)", " 3 (Fused)", " 4 (Refined)" };
+            for (var tier = 0; tier < names.Length; tier++)
+            {
+                var mode = tier == 2 ? "Group" : "Solo";
+                tracker.Observe(at, $"You have entered The Plane of Hate - {mode}{names[tier]}.");
+                Check($"Refined alias does not accept a minion at D{tier}",
+                    !tracker.Observe(at, "You have slain Innoruuk`s Chosen!"));
+                var killAt = at.AddMinutes(tier - 4);
+                Check($"Hate clear records D{tier} and mode",
+                    tracker.Observe(killAt, "You have slain Innoruuk, the Prince of Hate!") &&
+                    tracker.Kills.Any(kill => kill.At == killAt && kill.Name == "Innoruuk" &&
+                        kill.Difficulty == tier && kill.Mode == mode && kill.ConfirmedInstance));
+                Check($"Duplicate D{tier} does not add a clear", !tracker.Observe(killAt, "You have slain Innoruuk!"));
+            }
+
+            tracker.Observe(at, "You have entered Karnor's Castle - Solo 3 (Fused).");
+            Check("Protector kill via group line uses the confirmed Kunark instance",
+                tracker.Observe(at, "Atrox Protector has been slain by Sayser!") &&
+                tracker.Kills.Any(kill => kill.Name == "Atrox Protector" && kill.Difficulty == 3 && kill.ConfirmedInstance));
+            Check("Drusella's pet does not count as a clear", !tracker.Observe(at, "You have slain Drusella Sathir pet!"));
+            Check("A boss killed by another NPC is not credited to the player",
+                !tracker.Observe(at, "Atrox Protector has been slain by Innoruuk`s Chosen!"));
+            tracker.Observe(at, "Sayser has been removed from the expedition.");
+            Check("Expedition removal clears the previous difficulty",
+                tracker.Observe(at.AddSeconds(1), "You have slain Drusella Sathir!") &&
+                tracker.Kills.Any(kill => kill.Name == "Drusella Sathir" && kill.Difficulty is null));
+            tracker.Observe(at, "You have entered The Plane of Hate 4 (Refined).");
+            Check("Numbered open-world zone records the tier but cannot confirm the lockout",
+                tracker.Observe(at.AddMinutes(2), "You have slain Innoruuk!") &&
+                tracker.Kills.Any(kill => kill.At == at.AddMinutes(2) && kill.Difficulty == 4 && !kill.ConfirmedInstance));
+            tracker.Observe(at, "You have entered The Ruins of Sebilis - Solo 4 (Refined).");
+            Check("An unrelated instance cannot set a boss difficulty",
+                tracker.Observe(at.AddMinutes(3), "You have slain Innoruuk!") &&
+                tracker.Kills.Any(kill => kill.At == at.AddMinutes(3) && kill.Difficulty is null));
+            tracker.Flush();
+            Check("Clear data survives restart and stays on the character and server",
+                new RaidLockouts("sayser", "halas", file).Kills.Count() == 9 &&
+                !new RaidLockouts("Sayser", "OtherServer", file).Kills.Any() &&
+                !new RaidLockouts("OtherCharacter", "Halas", file).Kills.Any());
+            Check("Replay attribution replaces the matching legacy entry",
+                (JsonSerializer.Deserialize<RaidKill[]>(File.ReadAllText(file)) ?? []).All(kill => kill.CharacterKey is not null));
+
+            const string complete =
+                "[Wed Dec 09 20:00:00 2026] The Ruins of Sebilis is now available to you.\r\n" +
+                "[Wed Dec 09 20:00:01 2026] LOADING, PLEASE WAIT...\r\n" +
+                "[Wed Dec 09 20:00:30 2026] You have entered The Ruins of Sebilis 4 (Refined).\r\n" +
+                "[Wed Dec 09 20:01:00 2026] You have slain Trakanon!\r\n";
+            const string later = "[Wed Dec 09 20:02:00 2026] You have slain Trakanon!\r\n";
+            File.WriteAllText(log, complete + later);
+            var replay = RaidLockouts.ReadHistory(log, complete.Length + later.Length - 1, "Sayser", "Halas", CancellationToken.None);
+            Check("Raid replay ignores a partial line at the live boundary",
+                replay.Kills.Count() == 1 && replay.Kills.Single() is { Name: "Trakanon", Difficulty: 4, ConfirmedInstance: true });
+            tracker.MergeReplay(replay);
+            Check("Live boss kill inherits the raid instance from replay",
+                tracker.Observe(at.AddMinutes(2), "You have slain Trakanon!") &&
+                tracker.Kills.Count(kill => kill.Name == "Trakanon" && kill.Difficulty == 4) == 2);
+
+            var winter = new DateTimeOffset(2026, 12, 15, 16, 0, 0, TimeSpan.Zero);
+            var summer = new DateTimeOffset(2026, 8, 11, 15, 0, 0, TimeSpan.Zero);
+            Check("Weekly raid reset is Tuesday 8 AM Pacific in both seasons",
+                RaidLockouts.GetLootWeek(winter.AddSeconds(-1)).Next == winter &&
+                RaidLockouts.GetLootWeek(winter).Start == winter &&
+                RaidLockouts.GetLootWeek(summer).Start == summer);
+            var dstWeek = RaidLockouts.GetLootWeek(new DateTimeOffset(2026, 3, 5, 0, 0, 0, TimeSpan.Zero));
+            Check("The spring DST change advances the UTC weekly reset by one hour",
+                dstWeek.Next - dstWeek.Start == TimeSpan.FromHours(167));
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    private static void RunPotentialDropTests()
+    {
+        string[] moteTiers = ["Infinitesimal", "Minor", "Lesser", "", "Major", "Greater", "Superior", "Grand", "Ascendant", "Infinite"];
+        string[] fragmentTiers = ["Infinitesimal", "Lesser", "", "Major", "Greater", "Superior", "Grand", "Ascendant", "Infinite"];
+        foreach (var (kind, tiers) in new[] { ("Mote", moteTiers), ("Fragment", fragmentTiers) })
+        foreach (var tier in tiers)
+        {
+            var name = $"{kind} of {(tier.Length == 0 ? "" : tier + " ")}Potential";
+            Check($"{name} on corpse loot",
+                PotentialDropAlerts.TryReadDrop($"--You have looted a {name} from an ire ghast's corpse.--", out var read) &&
+                read == name);
+        }
+
+        Check("Auto-stored mote drop is recognized",
+            PotentialDropAlerts.TryReadDrop("You looted a Mote of Infinitesimal Potential from Bzzzt's corpse and stored it in your currency", out var stored) &&
+            stored == "Mote of Infinitesimal Potential");
+        Check("Chest fragment drop is recognized",
+            PotentialDropAlerts.TryReadDrop("--You have looted 2 Fragment of Grand Potential from Chest .--", out var chest) &&
+            chest == "Fragment of Grand Potential");
+        Check("Reward Chest fragment drop is recognized",
+            PotentialDropAlerts.TryReadDrop("--You have looted 3 Fragment of Major Potential from Reward Chest.--", out var reward) &&
+            reward == "Fragment of Major Potential");
+        Check("Reward Chest mote automatically stored in currency is recognized",
+            PotentialDropAlerts.TryReadDrop("You looted 12 Mote of Major Potential from Reward Chest and stored it in your currency", out var storedMote) &&
+            storedMote == "Mote of Major Potential");
+        Check("Reward Chest fragment automatically stored in currency is recognized",
+            PotentialDropAlerts.TryReadDrop("You looted 2 Fragment of Major Potential from Reward Chest and stored it in your currency", out var storedFragment) &&
+            storedFragment == "Fragment of Major Potential");
+        Check("Actual Minor fragment drop is recognized",
+            PotentialDropAlerts.TryReadDrop("You looted a Fragment of Minor Potential from a spite golem's corpse and stored it in your currency", out var minor) &&
+            minor == "Fragment of Minor Potential");
+        Check("Auto-sold mote is still a drop",
+            PotentialDropAlerts.TryReadDrop("You looted a Mote of Potential from an ore golem's corpse and sold it for free.", out _));
+        foreach (var line in new[]
+        {
+            "Babs tells General:1, 'Mote of Ascendant Potential dropped'",
+            "You purchased 2 Fragment of Potential from a merchant for  4 platinum.",
+            "You have been given: Mote of Grand Potential",
+            "--You have looted a Mote of Potential +1 from a bat's corpse.--"
+        })
+            Check("Ignores non-drop or unlisted item: " + line, !PotentialDropAlerts.TryReadDrop(line, out _));
+        Check("Existing settings default to tracking off",
+            JsonSerializer.Deserialize<VoiceSettings>("{}") is { PotentialTrackingEnabled: false, PotentialVoiceEngine: null });
+        var chosen = new VoiceSettings
+        {
+            Engine = VoiceEngineKind.Windows, PotentialTrackingEnabled = true,
+            PotentialVoiceEngine = VoiceEngineKind.Natural, PotentialVoiceId = NaturalTts.Voices[0].Id
+        };
+        var model = new global::EQLDamageMeter.AlertVolumeSettingsViewModel(70, chosen);
+        var readBack = model.ToVoiceSettings();
+        Check("Mote voice selection is independent of the general voice",
+            readBack.Engine == VoiceEngineKind.Windows && readBack.PotentialTrackingEnabled &&
+            readBack.PotentialVoiceEngine == VoiceEngineKind.Natural && readBack.PotentialVoiceId == chosen.PotentialVoiceId &&
+            model.ShowDownload);
+        model.PotentialTrackingEnabled = false;
+        Check("Disabling tracking retains the user's preferred voice",
+            model.ToVoiceSettings() is { PotentialTrackingEnabled: false, PotentialVoiceEngine: VoiceEngineKind.Natural } &&
+            !model.ShowDownload);
     }
 
     private static BuffRuleSettings Rule(string name, SpellTrackerCategory category,

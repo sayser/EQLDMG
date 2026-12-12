@@ -118,9 +118,6 @@ public sealed class BuffTracker
     private static readonly Regex ZoneLoading = new(
         @"^LOADING, PLEASE WAIT\.\.\.$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
-    private static readonly Regex ZoneEntered = new(
-        @"^You have entered .+\.$",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
     /// <summary>
     /// Direct spell land attribution, e.g. "You hit X for 55 points of poison damage by Envenomed Bolt."
     /// or "Bzzazzt hit X for 100 points of poison damage by Deadly Poison." Shared land text
@@ -275,7 +272,7 @@ public sealed class BuffTracker
         // Gate / zone / evac ends enemy control and DoTs immediately (charm included).
         if ((message.Contains("LOADING", StringComparison.OrdinalIgnoreCase) ||
              message.Contains("entered", StringComparison.OrdinalIgnoreCase)) &&
-            (ZoneLoading.IsMatch(message) || ZoneEntered.IsMatch(message)))
+            (ZoneLoading.IsMatch(message) || ZoneLogMessage.IsEntrance(message)))
         {
             ClearEnemyEffectsOnZone();
             return;

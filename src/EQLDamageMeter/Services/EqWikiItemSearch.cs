@@ -8,6 +8,12 @@ public static class EqWikiItemSearch
 {
     private static readonly HttpClient Http = CreateClient();
 
+    internal static string NormalizeTitle(string title) =>
+        string.Join(' ', title.Replace('_', ' ').Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+
+    internal static bool TitlesMatch(string left, string right) =>
+        string.Equals(NormalizeTitle(left), NormalizeTitle(right), StringComparison.OrdinalIgnoreCase);
+
     public static async Task<(IReadOnlyList<string> Titles, string? Error)> SearchAsync(string query,
         int limit = 25, CancellationToken cancellationToken = default)
     {

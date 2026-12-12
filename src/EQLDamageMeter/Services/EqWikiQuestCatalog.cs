@@ -8,7 +8,10 @@ namespace EQLDamageMeter.Services;
 
 public sealed class EqWikiQuestCatalog
 {
-    private static readonly string CachePath = AppPaths.Combine("quest_catalog.json");
+    public const int CacheVersion = 2;
+
+    private readonly string _cachePath;
+    private readonly HttpClient _http;
     private static readonly HttpClient Http = CreateClient();
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
@@ -32,32 +35,42 @@ public sealed class EqWikiQuestCatalog
     /// </summary>
     private static readonly string[] OutOfEraCategories =
     [
-        "Category:Epic Quests Era",
-        "Category:Kunark Era",
         "Category:Velious Era",
         "Category:Luclin Era",
         "Category:Chardok Era",
         "Category:Chardok Revamp Era",
         "Category:FearHateRevamp Era",
         "Category:Hole VP Era",
-        "Category:UNKNOWN ERA, please correct!"
+        "Category:WarrensFearHateRevamp Era",
+        "Category:UNKNOWN ERA, please correct!",
+        "Category:Unimplemented Quests"
     ];
 
-    private IReadOnlyList<string> _titles = [];
+    private QuestCatalogDocument? _catalog;
 
-    public IReadOnlyList<string> Titles => _titles;
-    public DateTime? FetchedAtUtc { get; private set; }
-    public bool IsLoaded => _titles.Count > 0;
+    public EqWikiQuestCatalog(string? cachePath = null, HttpClient? http = null)
+    {
+        _cachePath = cachePath ?? AppPaths.Combine("quest_catalog.json");
+        _http = http ?? Http;
+    }
+
+    public IReadOnlyList<string> Titles => _catalog?.Titles ?? [];
+    public DateTime? FetchedAtUtc => _catalog?.FetchedAtUtc;
+    public bool IsLoaded => Titles.Count > 0;
+    // Older catalogs still provide offline suggestions, but don't defer fetching the expanded Kunark list.
+    public bool NeedsRefresh => _catalog is not { Version: CacheVersion, Titles.Count: > 0 } catalog ||
+                                DateTime.UtcNow - catalog.FetchedAtUtc >= TimeSpan.FromDays(1);
 
     public void LoadCached()
     {
         try
         {
-            if (!File.Exists(CachePath)) return;
-            var document = JsonSerializer.Deserialize<QuestCatalogDocument>(File.ReadAllText(CachePath), JsonOptions);
+            if (!File.Exists(_cachePath)) return;
+            var document = JsonSerializer.Deserialize<QuestCatalogDocument>(File.ReadAllText(_cachePath), JsonOptions);
             if (document?.Titles is not { Count: > 0 }) return;
-            _titles = NormalizeTitles(document.Titles);
-            FetchedAtUtc = document.FetchedAtUtc;
+            document.Titles = NormalizeTitles(document.Titles);
+            if (document.Titles.Count > 0)
+                _catalog = document;
         }
         catch (IOException)
         {
@@ -74,30 +87,33 @@ public sealed class EqWikiQuestCatalog
     {
         try
         {
-            var titles = await FetchCategoryTitlesAsync("Category:Quests", cancellationToken);
-            if (titles.Count == 0)
-                return (false, "No quests were returned from the wiki.");
+            var titles = await FetchCategoryTitlesAsync("Category:Quests", "page", cancellationToken);
 
-            var outOfEra = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var category in OutOfEraCategories)
+            // Some pages (e.g. Testament of Vanear Quest) appear under their
+            // class categories but are missing the top-level Quests tag.
+            foreach (var category in await FetchCategoryTitlesAsync("Category:Quests", "subcat", cancellationToken))
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                foreach (var title in await FetchCategoryTitlesAsync(category, cancellationToken))
-                    outOfEra.Add(title);
+                if (IsQuestCategory(category) && !IsUnsupportedCategory(category))
+                    titles.AddRange(await FetchCategoryTitlesAsync(category, "page", cancellationToken));
             }
 
-            _titles = NormalizeTitles(titles.Where(title => !outOfEra.Contains(title)));
-            FetchedAtUtc = DateTime.UtcNow;
+            var exclusions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var category in OutOfEraCategories)
+                exclusions.UnionWith(await FetchCategoryTitlesAsync(category, "page", cancellationToken));
 
             var document = new QuestCatalogDocument
             {
-                FetchedAtUtc = FetchedAtUtc.Value,
-                Titles = _titles.ToList()
+                Version = CacheVersion,
+                FetchedAtUtc = DateTime.UtcNow,
+                Titles = NormalizeTitles(titles.Where(title => !exclusions.Contains(title)))
             };
-            var temporaryPath = CachePath + ".tmp";
-            await File.WriteAllTextAsync(temporaryPath, JsonSerializer.Serialize(document, JsonOptions),
-                cancellationToken);
-            File.Move(temporaryPath, CachePath, overwrite: true);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (document.Titles.Count == 0)
+                return (false, "No supported quests were returned from the wiki.");
+
+            await TrySaveAsync(document, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            _catalog = document;
             return (true, null);
         }
         catch (HttpRequestException)
@@ -110,11 +126,7 @@ public sealed class EqWikiQuestCatalog
         }
         catch (IOException)
         {
-            return (false, "The quest catalog cache could not be written.");
-        }
-        catch (UnauthorizedAccessException)
-        {
-            return (false, "Access to the quest catalog cache was denied.");
+            return (false, "Could not read the wiki response.");
         }
         catch (JsonException)
         {
@@ -122,14 +134,35 @@ public sealed class EqWikiQuestCatalog
         }
     }
 
+    private async Task TrySaveAsync(QuestCatalogDocument document, CancellationToken cancellationToken)
+    {
+        var temporaryPath = $"{_cachePath}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            await File.WriteAllTextAsync(temporaryPath, JsonSerializer.Serialize(document, JsonOptions),
+                cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temporaryPath, _cachePath, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A read-only or inaccessible cache does not make the downloaded catalog unusable.
+        }
+        finally
+        {
+            try { File.Delete(temporaryPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
     public IReadOnlyList<string> FindMatches(string query, int limit = 250)
     {
-        if (_titles.Count == 0 || string.IsNullOrWhiteSpace(query)) return [];
-        var needle = query.Trim();
+        if (string.IsNullOrWhiteSpace(query)) return [];
+        var needle = NormalizeTitle(query);
         // Prefer titles that start with the query, then alphabetical contains matches.
         var startsWith = new List<string>();
         var contains = new List<string>();
-        foreach (var title in _titles)
+        foreach (var title in Titles)
         {
             if (!title.Contains(needle, StringComparison.OrdinalIgnoreCase)) continue;
             if (title.StartsWith(needle, StringComparison.OrdinalIgnoreCase)) startsWith.Add(title);
@@ -142,16 +175,16 @@ public sealed class EqWikiQuestCatalog
     public bool TryResolveTitle(string query, out string title)
     {
         title = string.Empty;
-        if (string.IsNullOrWhiteSpace(query) || _titles.Count == 0) return false;
-        var exact = _titles.FirstOrDefault(item =>
-            item.Equals(query.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (string.IsNullOrWhiteSpace(query)) return false;
+        var needle = NormalizeTitle(query);
+        var exact = Titles.FirstOrDefault(item => item.Equals(needle, StringComparison.OrdinalIgnoreCase));
         if (exact is not null)
         {
             title = exact;
             return true;
         }
 
-        var matches = FindMatches(query, 1);
+        var matches = FindMatches(query, 2);
         if (matches.Count != 1) return false;
         title = matches[0];
         return true;
@@ -160,22 +193,35 @@ public sealed class EqWikiQuestCatalog
     public static bool IsExcludedTitle(string? title)
     {
         if (string.IsNullOrWhiteSpace(title)) return true;
-        var trimmed = title.Trim();
-        if (ExcludedTitles.Contains(trimmed)) return true;
-        // Class epics (and any similarly named epic quest pages).
-        if (trimmed.EndsWith("Epic Quest", StringComparison.OrdinalIgnoreCase)) return true;
-        return false;
+        return ExcludedTitles.Contains(NormalizeTitle(title));
     }
 
-    private static IReadOnlyList<string> NormalizeTitles(IEnumerable<string> titles) =>
+    public static bool IsQuestCategory(string category)
+    {
+        var name = NormalizeCategory(category);
+        return name.Equals("Quests", StringComparison.OrdinalIgnoreCase) ||
+               name.EndsWith(" Quests", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static bool IsUnsupportedCategory(string category) =>
+        OutOfEraCategories.Any(excluded => NormalizeCategory(excluded).Equals(
+            NormalizeCategory(category), StringComparison.OrdinalIgnoreCase));
+
+    private static string NormalizeCategory(string category) =>
+        (category.StartsWith("Category:", StringComparison.OrdinalIgnoreCase) ? category[9..] : category)
+        .Replace('_', ' ').Trim();
+
+    private static string NormalizeTitle(string title) => title.Replace('_', ' ').Trim();
+
+    private static List<string> NormalizeTitles(IEnumerable<string> titles) =>
         titles
             .Where(title => !IsExcludedTitle(title))
-            .Select(title => title.Trim())
+            .Select(NormalizeTitle)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(title => title, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
+            .ToList();
 
-    private static async Task<List<string>> FetchCategoryTitlesAsync(string categoryTitle,
+    private async Task<List<string>> FetchCategoryTitlesAsync(string categoryTitle, string memberType,
         CancellationToken cancellationToken)
     {
         var titles = new List<string>();
@@ -185,19 +231,21 @@ public sealed class EqWikiQuestCatalog
             var url =
                 "https://eqlwiki.com/api.php?action=query&list=categorymembers" +
                 "&cmtitle=" + Uri.EscapeDataString(categoryTitle) +
-                "&cmtype=page&cmlimit=500&format=json" +
+                "&cmtype=" + memberType + "&cmlimit=500&format=json" +
                 (continueToken is null
                     ? string.Empty
                     : "&cmcontinue=" + Uri.EscapeDataString(continueToken));
-            await using var stream = await Http.GetStreamAsync(url, cancellationToken);
+            await using var stream = await _http.GetStreamAsync(url, cancellationToken);
             var payload = await JsonSerializer.DeserializeAsync<CategoryMembersResponse>(stream,
                 cancellationToken: cancellationToken);
+            if (payload?.Query?.CategoryMembers is null)
+                throw new JsonException($"Wiki did not return members for {categoryTitle}.");
             if (payload?.Query?.CategoryMembers is { Count: > 0 } members)
             {
                 foreach (var member in members)
                 {
                     if (string.IsNullOrWhiteSpace(member.Title)) continue;
-                    titles.Add(member.Title.Trim());
+                    titles.Add(NormalizeTitle(member.Title));
                 }
             }
 

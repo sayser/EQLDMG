@@ -17,7 +17,14 @@ LIVE ENCOUNTER TRACKING
 - Separates encounters after a kill or 10 seconds of combat inactivity.
 - Displays encounter duration, total character damage, encounter DPS, and rolling current DPS.
 - Uses a 10-second rolling window for Current DPS.
-- Keeps the five most recent completed encounters in Encounter History.
+- Keeps the 100 most recent completed encounters in Encounter History, with an average of the last ten.
+- Graphs whole-pull damage per second, and can split one pull's ranking by enemy.
+- Shows recast bars from "You begin casting" using the recast column in spells_us.txt.
+- Raid Tracker groups Classic and Kunark bosses, records D0–D4 clears from the character log, and shows the weekly bonus-loot reset separately from estimated boss loot replay windows.
+- Enable Mote/Fragment Tracking under Settings → Alerts & Voice to announce matching live loot lines with a voice of your choice.
+- Items searches the live EQ Legends Wiki. Quest Tracker uses a cached quest-title list for suggestions, refreshes it when stale at startup or through **Refresh list**, and opens full quest titles live even before they appear in the cache. Both tabs only show details the wiki provides.
+- Item and spell previews go to +11. Rank XI spells keep rank X mana/endurance costs. Gear uses the wiki's +11 stat page if available; otherwise regular stats are estimated, and you can enter exact Amplification heroic bonuses from the in-game tooltip for the current session.
+- Loot rows name Plane of Sky quests and opened quest pages that use the item.
 - Returns from a selected historical encounter to the live display when a new fight begins.
 - Supports manual encounter reset.
 
@@ -125,7 +132,7 @@ USING THE APPLICATION
 3. Enter combat. The display begins calculating after the first qualifying combat events.
 4. Select a player or pet in the ranking to inspect Offense, Defense, and Healing details.
 5. Enable Combine pet DPS with owner to roll normal and charmed pet damage into the owner's ranking.
-6. Use Overlay for the compact live ranking window.
+6. Open the DPS overlay for a compact fight ranking. Click a combatant to expand or collapse their spell and skill damage in place. With **Combine Pet Damage** enabled, the owner's total includes each pet and the expanded breakdown shows each pet's DPS by name. Unlock the overlay to click its rows.
 7. Select a completed fight in Encounter History to review it. A new fight automatically returns the display to live data.
 8. Use Reset when you want to discard the current encounter manually.
 

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Text.Json;
 using EQLDamageMeter.Models;
@@ -5,24 +6,50 @@ using EQLDamageMeter.Models;
 namespace EQLDamageMeter.Services;
 
 /// <summary>
-/// Local map from an item name to the Plane of Sky quests that require it.
-/// Wiki backlinks are merged on top of this when the loot table loads.
+/// Quest labels for loot rows, from the bundled Sky catalog, parsed quests,
+/// and confirmed item uses looked up while viewing possible drops.
 /// </summary>
 public static class ItemUseIndex
 {
     private static readonly Lazy<Dictionary<string, string[]>> SkyUses = new(BuildSkyUses);
+    private static readonly ConcurrentDictionary<string, string[]> WikiUses = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, byte> ParsedQuestTitles = new(StringComparer.OrdinalIgnoreCase);
 
     public static IReadOnlyList<string> QuestsFor(string? itemName)
     {
-        var key = SkyItemName.Normalize(itemName);
+        var key = QuestItemIndex.NormalizeItemKey(itemName);
         if (key.Length == 0) return [];
         return SkyUses.Value.TryGetValue(key, out var uses) ? uses : [];
     }
 
+    public static void SetWikiQuests(string itemName, IEnumerable<string> questTitles)
+    {
+        var key = QuestItemIndex.NormalizeItemKey(itemName);
+        if (key.Length == 0) return;
+        var titles = questTitles.Where(title => !EqWikiQuestCatalog.IsExcludedTitle(title))
+            .Select(QuestItemIndex.NormalizeQuestTitle)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Order(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (titles.Length == 0) WikiUses.TryRemove(key, out _);
+        else WikiUses[key] = titles;
+    }
+
+    // A quest parsed directly in this session is authoritative over any older item-side links.
+    internal static void InvalidateWikiQuest(string questTitle) => ParsedQuestTitles.TryAdd(questTitle, 0);
+
     public static string Summary(string? itemName)
     {
-        var quests = QuestsFor(itemName);
-        return quests.Count == 0 ? string.Empty : "Quests: " + string.Join(", ", quests);
+        var key = QuestItemIndex.NormalizeItemKey(itemName);
+        if (key.Length == 0) return string.Empty;
+        WikiUses.TryGetValue(key, out var fromWiki);
+        var labels = QuestsFor(key).Concat(QuestItemIndex.LabelsFor(key))
+            .Concat((fromWiki ?? []).Where(quest => !ParsedQuestTitles.ContainsKey(quest))
+                .Select(quest => "Quest · " + quest))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(12)
+            .ToArray();
+        return labels.Length == 0 ? string.Empty : "Quests: " + string.Join(", ", labels);
     }
 
     private static Dictionary<string, string[]> BuildSkyUses()
@@ -43,7 +70,7 @@ public static class ItemUseIndex
                     var label = $"Plane of Sky · {cls.ClassName} · {ShortQuest(reward.QuestName, cls.ClassName)}";
                     foreach (var item in reward.RequiredItems)
                     {
-                        var key = SkyItemName.Normalize(item.ItemName);
+                        var key = QuestItemIndex.NormalizeItemKey(item.ItemName);
                         if (key.Length == 0) continue;
                         if (!bag.TryGetValue(key, out var set))
                         {

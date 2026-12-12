@@ -149,27 +149,31 @@ public static class AppSettingsStore
         voice.WindowsVoiceId ??= string.Empty;
         voice.NaturalVoiceId = string.IsNullOrWhiteSpace(voice.NaturalVoiceId) ? "af_heart" : voice.NaturalVoiceId;
         voice.BossDefeatSoundPath = EventSoundService.ResolveSoundPath(voice.BossDefeatSoundPath);
+        voice.PotentialVoiceId ??= string.Empty;
         return voice;
     }
 
-    public static Task<bool> TrySaveVoiceAsync(VoiceSettings voice,
+    public static Task<bool> TrySaveAlertSettingsAsync(int volumePercent, VoiceSettings voice,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(voice);
-        return UpdateAsync(settings => settings.Voice = new VoiceSettings
+        var savedVoice = new VoiceSettings
         {
             Engine = voice.Engine,
             WindowsVoiceId = voice.WindowsVoiceId?.Trim() ?? string.Empty,
             NaturalVoiceId = string.IsNullOrWhiteSpace(voice.NaturalVoiceId) ? "af_heart" : voice.NaturalVoiceId.Trim(),
             BossDefeatSoundEnabled = voice.BossDefeatSoundEnabled,
-            BossDefeatSoundPath = EventSoundService.PersistSoundPath(voice.BossDefeatSoundPath)
+            BossDefeatSoundPath = EventSoundService.PersistSoundPath(voice.BossDefeatSoundPath),
+            PotentialTrackingEnabled = voice.PotentialTrackingEnabled,
+            PotentialVoiceEngine = voice.PotentialVoiceEngine,
+            PotentialVoiceId = voice.PotentialVoiceId?.Trim() ?? string.Empty
+        };
+        return UpdateAsync(settings =>
+        {
+            settings.AlertVolumePercent = Math.Clamp(volumePercent, 0, 100);
+            settings.Voice = savedVoice;
         }, cancellationToken);
     }
-
-    public static Task<bool> TrySaveAlertVolumePercentAsync(int volumePercent,
-        CancellationToken cancellationToken = default) =>
-        UpdateAsync(settings => settings.AlertVolumePercent = Math.Clamp(volumePercent, 0, 100),
-            cancellationToken);
 
     /// <summary>
     /// Rewrites settings.json without legacy Buff/DoT/Control rule lists after those
@@ -228,7 +232,8 @@ public static class AppSettingsStore
         await SettingsGate.WaitAsync(cancellationToken);
         try
         {
-            var settings = TryLoad() ?? new AppSettings();
+            var settings = TryLoad();
+            if (settings is null) return false;
             update(settings);
             var temporaryPath = SettingsPath + ".tmp";
             await using (var stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write,

@@ -197,6 +197,26 @@
                 </StackPanel>
             </Border>
 
+            <Border Style="{StaticResource Section}">
+                <StackPanel>
+                    <CheckBox Content="Mote/Fragment Tracking" AutomationProperties.Name="Mote/Fragment Tracking"
+                              IsChecked="{Binding PotentialTrackingEnabled}" Foreground="#E8F5FC" FontWeight="SemiBold" />
+                    <TextBlock Text="Announce the item name when the game logs a Mote or Fragment drop."
+                               Foreground="#9BB9CD" FontSize="11" TextWrapping="Wrap" Margin="0,4,0,0" />
+                    <Grid Margin="0,6,0,0"
+                          Visibility="{Binding PotentialTrackingEnabled, Converter={StaticResource BooleanToVisibility}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <ComboBox Style="{StaticResource DialogCombo}" AutomationProperties.Name="Mote/Fragment voice"
+                                  ItemsSource="{Binding PotentialVoices}" SelectedItem="{Binding SelectedPotentialVoice}" />
+                        <Button Grid.Column="1" Content="▶ PREVIEW" Padding="12,6" Margin="8,0,0,0"
+                                Foreground="#E8B84A" Click="PreviewPotential_Click" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,2,0,0">
                 <Button Content="Cancel" Padding="14,7" Margin="0,0,8,0" IsCancel="True" Click="Cancel_Click" />
                 <Button Content="Save" Padding="16,7" Background="#684CC0" BorderBrush="#A98BFF"

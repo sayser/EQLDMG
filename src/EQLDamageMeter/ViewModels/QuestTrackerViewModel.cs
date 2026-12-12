@@ -9,14 +9,32 @@ namespace EQLDamageMeter.ViewModels;
 
 public sealed class QuestTrackerViewModel : ObservableObject
 {
-    private readonly EqWikiQuestCatalog _catalog = new();
+    private readonly EqWikiQuestCatalog _catalog;
+    private readonly Func<string, CancellationToken, Task<(QuestDetails? Details, string? Error)>> _fetchQuest;
+    private readonly QuestItemIndex _itemIndex;
     private readonly BuffAlertService _alerts = new();
     private readonly Dictionary<string, DateTime> _recentAlerts = new(StringComparer.OrdinalIgnoreCase);
     private string _searchText = string.Empty;
     private string _statusText = "Load quest list from the wiki to begin";
     private string _catalogSummary = "Catalog not loaded";
     private bool _isBusy;
+    private bool _isRefreshing;
+    private CancellationTokenSource? _questLoad;
     private QuestDetailsViewModel? _selectedQuest;
+
+    public QuestTrackerViewModel() : this(new(), EqWikiQuestParser.FetchAsync, QuestItemIndex.Default)
+    {
+    }
+
+    public QuestTrackerViewModel(EqWikiQuestCatalog catalog,
+        Func<string, CancellationToken, Task<(QuestDetails? Details, string? Error)>> fetchQuest, QuestItemIndex itemIndex)
+    {
+        _catalog = catalog;
+        _fetchQuest = fetchQuest;
+        _itemIndex = itemIndex;
+    }
+
+    public event EventHandler<EventArgs>? AmbiguousSearchSubmitted;
 
     public ObservableCollection<QuestItemRowViewModel> SuggestedItems { get; } = [];
     public ObservableCollection<TrackedQuestItemViewModel> TrackedItems { get; } = [];
@@ -27,7 +45,14 @@ public sealed class QuestTrackerViewModel : ObservableObject
     public string SearchText
     {
         get => _searchText;
-        set => SetProperty(ref _searchText, value);
+        set
+        {
+            if (!SetProperty(ref _searchText, value) || _questLoad is not { } previous) return;
+            _questLoad = null;
+            previous.Cancel();
+            IsBusy = false;
+            StatusText = "Choose a quest to load.";
+        }
     }
 
     public string StatusText
@@ -79,58 +104,65 @@ public sealed class QuestTrackerViewModel : ObservableObject
         if (_catalog.IsLoaded)
         {
             StatusText = $"Ready · {_catalog.Titles.Count} quests cached";
-            return;
         }
 
-        StatusText = "Downloading quest list from eqlwiki.com…";
-        _ = RefreshCatalogAsync();
+        if (_catalog.NeedsRefresh)
+            _ = RefreshCatalogAsync(updateStatus: !_catalog.IsLoaded);
     }
 
     public IReadOnlyList<string> FindMatches(string query) => _catalog.FindMatches(query);
 
-    public async Task RefreshCatalogAsync()
+    public async Task RefreshCatalogAsync(bool updateStatus = true, CancellationToken cancellationToken = default)
     {
-        if (IsBusy) return;
-        IsBusy = true;
-        StatusText = "Downloading quest list from eqlwiki.com…";
+        if (_isRefreshing) return;
+        _isRefreshing = true;
+        var downloading = updateStatus && !IsBusy;
+        if (downloading) StatusText = "Downloading quest list from eqlwiki.com…";
+        var initialStatus = StatusText;
         try
         {
-            var (ok, error) = await _catalog.RefreshAsync();
+            var (ok, error) = await _catalog.RefreshAsync(cancellationToken);
             UpdateCatalogSummary();
-            StatusText = ok
-                ? $"Loaded {_catalog.Titles.Count} quests from the wiki"
-                : error ?? "Quest list refresh failed.";
+            if (downloading && StatusText == initialStatus)
+                StatusText = ok
+                    ? $"Loaded {_catalog.Titles.Count} quests from the wiki"
+                    : error ?? "Quest list refresh failed.";
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            if (downloading && StatusText == initialStatus)
+                StatusText = "Quest list refresh canceled.";
         }
         finally
         {
-            IsBusy = false;
+            _isRefreshing = false;
         }
     }
 
-    public async Task SelectSuggestionAsync(string title)
+    public async Task LoadSelectedSearchAsync(CancellationToken cancellationToken = default)
     {
-        SearchText = title;
-        await LoadQuestAsync(title);
-    }
+        if (IsBusy || cancellationToken.IsCancellationRequested) return;
+        if (string.IsNullOrWhiteSpace(SearchText))
+        {
+            StatusText = "Enter a quest name.";
+            return;
+        }
 
-    public async Task LoadSelectedSearchAsync()
-    {
         if (_catalog.TryResolveTitle(SearchText, out var title))
         {
-            await LoadQuestAsync(title);
+            await LoadQuestAsync(title, cancellationToken);
             return;
         }
 
-        var matches = _catalog.FindMatches(SearchText, 1);
-        if (matches.Count == 1)
+        if (_catalog.FindMatches(SearchText, 2).Count > 1)
         {
-            await LoadQuestAsync(matches[0]);
+            StatusText = "Pick a quest from the suggestions list or enter the full wiki title.";
+            AmbiguousSearchSubmitted?.Invoke(this, EventArgs.Empty);
             return;
         }
 
-        StatusText = _catalog.IsLoaded
-            ? "Pick a quest from the suggestions list."
-            : "Refresh the quest list first.";
+        // A newly added page may not exist in the cached suggestions yet.
+        await LoadQuestAsync(SearchText.Trim(), cancellationToken);
     }
 
     public void TrackSuggestedItem(QuestItemRowViewModel item)
@@ -192,26 +224,31 @@ public sealed class QuestTrackerViewModel : ObservableObject
         StatusText = $"Tracked drop: {match.ItemName}";
     }
 
-    private async Task LoadQuestAsync(string title)
+    private async Task LoadQuestAsync(string title, CancellationToken cancellationToken)
     {
-        if (IsBusy) return;
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        _questLoad = request;
         IsBusy = true;
         StatusText = $"Loading {title}…";
+        SelectedQuest = null;
+        ChecklistLines.Clear();
+        SuggestedItems.Clear();
         try
         {
-            var (details, error) = await EqWikiQuestParser.FetchAsync(title);
+            var (details, error) = await _fetchQuest(title, request.Token);
+            if (!ReferenceEquals(_questLoad, request)) return;
+            request.Token.ThrowIfCancellationRequested();
             if (details is null)
             {
                 StatusText = error ?? "Quest details could not be loaded.";
                 return;
             }
 
-            SelectedQuest = QuestDetailsViewModel.From(details);
-            ChecklistLines.Clear();
+            // Replace this page's old associations only after it has loaded and parsed successfully.
+            _itemIndex.ReplaceQuestItems(details.Title, details.SuggestedItems, title);
             foreach (var line in details.ChecklistLines)
                 ChecklistLines.Add(line);
 
-            SuggestedItems.Clear();
             foreach (var itemName in details.SuggestedItems)
             {
                 SuggestedItems.Add(new QuestItemRowViewModel(itemName)
@@ -221,13 +258,23 @@ public sealed class QuestTrackerViewModel : ObservableObject
                 });
             }
 
+            SelectedQuest = QuestDetailsViewModel.From(details);
             StatusText = SuggestedItems.Count > 0
                 ? $"{details.Title} · {SuggestedItems.Count} suggested items"
                 : $"{details.Title} · no clear item list found (open wiki for full walkthrough)";
         }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            if (ReferenceEquals(_questLoad, request))
+                StatusText = "Quest load canceled.";
+        }
         finally
         {
-            IsBusy = false;
+            if (ReferenceEquals(_questLoad, request))
+            {
+                _questLoad = null;
+                IsBusy = false;
+            }
         }
     }
 
@@ -241,7 +288,7 @@ public sealed class QuestTrackerViewModel : ObservableObject
 
         var when = _catalog.FetchedAtUtc?.ToLocalTime()
             .ToString("g", CultureInfo.CurrentCulture) ?? "unknown";
-        CatalogSummary = $"{_catalog.Titles.Count} quests · cached {when}";
+        CatalogSummary = $"{_catalog.Titles.Count} quests · updated {when}";
     }
 
     private Task PersistAsync()

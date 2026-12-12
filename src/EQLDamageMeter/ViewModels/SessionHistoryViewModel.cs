@@ -14,6 +14,10 @@ public sealed class SessionHistoryViewModel : ObservableObject
     private SessionMobLootRowViewModel? _selectedMob;
     private bool _suppressSelectionSideEffects;
 
+    public SessionHistoryViewModel() =>
+        WeakEventManager<QuestItemIndex, EventArgs>.AddHandler(QuestItemIndex.Default,
+            nameof(QuestItemIndex.Changed), OnQuestItemIndexChanged);
+
     public ObservableCollection<SessionEntryViewModel> Sessions { get; } = [];
     public event Action? SelectionChanged;
 
@@ -69,6 +73,15 @@ public sealed class SessionHistoryViewModel : ObservableObject
     }
 
     public void ClearSelectedMob() => SelectedMob = null;
+
+    private void OnQuestItemIndexChanged(object? sender, EventArgs e)
+    {
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher is null || dispatcher.CheckAccess())
+            SelectedMob?.RefreshQuestLabels();
+        else
+            dispatcher.BeginInvoke(() => SelectedMob?.RefreshQuestLabels());
+    }
 
     public void LoadHistory(IEnumerable<SessionRecord> records, SessionRecord? current)
     {
@@ -595,53 +608,52 @@ public sealed class SessionMobLootRowViewModel : ObservableObject
 
     public void EnsureWikiLootLoaded()
     {
-        if (_wikiLootLoaded || _wikiLootInFlight) return;
-        _ = LoadWikiLootAsync();
+        RefreshQuestLabels();
+        if (_wikiLootInFlight) return;
+        if (!_wikiLootLoaded || WikiLootItems.Any(item => item.NeedsWikiDetails))
+            _ = LoadWikiLootAsync();
     }
 
     public void CancelWikiLoot()
     {
-        _wikiLootCts?.Cancel();
+        var previous = _wikiLootCts;
         _wikiLootCts = null;
         _wikiLootInFlight = false;
+        previous?.Cancel();
     }
 
     private async Task LoadWikiLootAsync()
     {
-        var cts = new CancellationTokenSource();
-        _wikiLootCts?.Cancel();
+        using var cts = new CancellationTokenSource();
         _wikiLootCts = cts;
         _wikiLootInFlight = true;
-        await SetWikiLootStatusAsync("Loading loot table from eqlwiki…", cts.Token);
         try
         {
-            var (table, error) = await EqWikiMobLoot.FetchAsync(Name, cts.Token);
-            if (cts.IsCancellationRequested) return;
-            if (table is null)
+            if (!_wikiLootLoaded)
             {
-                _wikiLootInFlight = false;
-                await SetWikiLootStatusAsync(error ?? "No loot table found on the wiki.", cts.Token);
-                return;
+                await SetWikiLootStatusAsync("Loading loot table from eqlwiki…", cts.Token);
+                var (table, error) = await EqWikiMobLoot.FetchAsync(Name, cts.Token);
+                cts.Token.ThrowIfCancellationRequested();
+                if (table is null)
+                {
+                    await SetWikiLootStatusAsync(error ?? "No loot table found on the wiki.", cts.Token);
+                    return;
+                }
+
+                await DispatchAsync(() =>
+                {
+                    WikiUrl = table.WikiUrl;
+                    WikiLootItems.Clear();
+                    foreach (var drop in table.Drops)
+                        WikiLootItems.Add(new WikiLootItemViewModel(drop.ItemName, drop.DropChance));
+                    _wikiLootLoaded = true;
+                    WikiLootStatus = table.Drops.Count == 0
+                        ? $"Wiki page found ({table.ResolvedTitle}), but no known loot was listed."
+                        : $"{table.Drops.Count} possible drops · {table.ResolvedTitle}";
+                    RaisePropertyChanged(nameof(WikiLootItemsVisibility));
+                }, cts.Token);
             }
 
-            var dropCount = 0;
-            await DispatchAsync(() =>
-            {
-                if (cts.IsCancellationRequested) return;
-                WikiUrl = table.WikiUrl;
-                WikiLootItems.Clear();
-                foreach (var drop in table.Drops)
-                    WikiLootItems.Add(new WikiLootItemViewModel(drop.ItemName, drop.DropChance));
-                dropCount = table.Drops.Count;
-                _wikiLootLoaded = true;
-                _wikiLootInFlight = false;
-                WikiLootStatus = dropCount == 0
-                    ? $"Wiki page found ({table.ResolvedTitle}), but no known loot was listed."
-                    : $"{dropCount} possible drops · {table.ResolvedTitle}";
-                RaisePropertyChanged(nameof(WikiLootItemsVisibility));
-            }, cts.Token);
-
-            if (cts.IsCancellationRequested || dropCount == 0) return;
             await LoadItemStatsAsync(cts.Token);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested)
@@ -650,15 +662,22 @@ public sealed class SessionMobLootRowViewModel : ObservableObject
         }
         catch
         {
-            _wikiLootInFlight = false;
-            await SetWikiLootStatusAsync("Could not load this mob's loot table.", cts.Token);
+            if (!cts.IsCancellationRequested && ReferenceEquals(_wikiLootCts, cts) && !_wikiLootLoaded)
+                WikiLootStatus = "Could not load this mob's loot table.";
+        }
+        finally
+        {
+            if (ReferenceEquals(_wikiLootCts, cts))
+            {
+                _wikiLootCts = null;
+                _wikiLootInFlight = false;
+            }
         }
     }
 
     private async Task LoadItemStatsAsync(CancellationToken cancellationToken)
     {
-        var items = WikiLootItems.Where(item =>
-            string.IsNullOrWhiteSpace(item.Stats) || string.IsNullOrWhiteSpace(item.Uses)).ToArray();
+        var items = WikiLootItems.Where(item => item.NeedsWikiDetails).ToArray();
         if (items.Length == 0) return;
         using var gate = new SemaphoreSlim(4, 4);
         var tasks = items.Select(async item =>
@@ -666,16 +685,25 @@ public sealed class SessionMobLootRowViewModel : ObservableObject
             await gate.WaitAsync(cancellationToken);
             try
             {
-                if (string.IsNullOrWhiteSpace(item.Stats))
+                if (item.NeedsStats)
                 {
                     var (stats, error) = await EqWikiItemStats.FetchStatsAsync(item.Name, cancellationToken);
                     await DispatchAsync(() => item.ApplyStats(stats, error), cancellationToken);
                 }
 
-                if (string.IsNullOrWhiteSpace(item.Uses))
+                if (item.NeedsUses)
                 {
                     var (uses, usesError) = await EqWikiItemUses.FetchUsesAsync(item.Name, cancellationToken);
-                    await DispatchAsync(() => item.ApplyUses(uses.Summary, usesError), cancellationToken);
+                    await DispatchAsync(() =>
+                    {
+                        var confirmed = uses.ConfirmedQuestTitles;
+                        if (usesError is null && confirmed is not null)
+                        {
+                            ItemUseIndex.SetWikiQuests(item.Name, confirmed);
+                            RefreshQuestLabels(item.Name);
+                        }
+                        item.ApplyUses(uses.Recipes, usesError, confirmed is not null);
+                    }, cancellationToken);
                 }
             }
             finally
@@ -686,15 +714,12 @@ public sealed class SessionMobLootRowViewModel : ObservableObject
         await Task.WhenAll(tasks);
     }
 
-    private async Task SetWikiLootStatusAsync(string status, CancellationToken cancellationToken) =>
-        await DispatchAsync(() =>
-        {
-            if (!cancellationToken.IsCancellationRequested)
-                WikiLootStatus = status;
-        }, cancellationToken);
+    private Task SetWikiLootStatusAsync(string status, CancellationToken cancellationToken) =>
+        DispatchAsync(() => WikiLootStatus = status, cancellationToken);
 
     private static Task DispatchAsync(Action action, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var dispatcher = Application.Current?.Dispatcher;
         if (dispatcher is null || dispatcher.CheckAccess())
         {
@@ -702,7 +727,11 @@ public sealed class SessionMobLootRowViewModel : ObservableObject
             return Task.CompletedTask;
         }
 
-        return dispatcher.InvokeAsync(action, DispatcherPriority.Background, cancellationToken).Task;
+        return dispatcher.InvokeAsync(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            action();
+        }, DispatcherPriority.Background, cancellationToken).Task;
     }
 
     public static SessionMobLootRowViewModel From(SessionMobLoot mob)
@@ -773,34 +802,21 @@ public sealed class SessionMobLootRowViewModel : ObservableObject
         _wikiLootLoaded = previous._wikiLootLoaded || WikiLootItems.Count > 0;
         _wikiLootInFlight = false;
         RaisePropertyChanged(nameof(WikiLootItemsVisibility));
-        if (!_wikiLootLoaded)
-        {
-            EnsureWikiLootLoaded();
-            return;
-        }
-
-        if (WikiLootItems.Any(item => string.IsNullOrWhiteSpace(item.Stats)))
-            _ = ResumeItemStatsAsync();
+        EnsureWikiLootLoaded();
     }
 
-    private async Task ResumeItemStatsAsync()
+    internal void RefreshQuestLabels(string? itemName = null)
     {
-        var cts = new CancellationTokenSource();
-        _wikiLootCts?.Cancel();
-        _wikiLootCts = cts;
-        _wikiLootInFlight = true;
-        try
-        {
-            await LoadItemStatsAsync(cts.Token);
-        }
-        catch (OperationCanceledException) when (cts.IsCancellationRequested)
-        {
-        }
-        finally
-        {
-            if (!cts.IsCancellationRequested)
-                _wikiLootInFlight = false;
-        }
+        var key = QuestItemIndex.NormalizeItemKey(itemName);
+        foreach (var row in HistoryItems.Concat(KillHistory.SelectMany(kill => kill.Items)))
+            if (Matches(row.Name))
+                row.RefreshUses();
+        foreach (var row in WikiLootItems)
+            if (Matches(row.Name))
+                row.RefreshUses();
+
+        bool Matches(string name) =>
+            key.Length == 0 || StringComparer.OrdinalIgnoreCase.Equals(key, QuestItemIndex.NormalizeItemKey(name));
     }
 
     public void OpenWiki()
@@ -861,31 +877,42 @@ public sealed class SessionMobKillViewModel
     }
 }
 
-public sealed class SessionLootItemRowViewModel
+public sealed class SessionLootItemRowViewModel : ObservableObject
 {
+    private string _uses = string.Empty;
     public string Name { get; private init; } = string.Empty;
     public string Disposition { get; private init; } = string.Empty;
     public string ValueText { get; private init; } = string.Empty;
     public int Count { get; private init; }
-    public string Uses { get; private init; } = string.Empty;
+    public string Uses => _uses;
     public string CountText => Count.ToString(CultureInfo.CurrentCulture);
     public Visibility UsesVisibility =>
         string.IsNullOrWhiteSpace(Uses) ? Visibility.Collapsed : Visibility.Visible;
 
-    public static SessionLootItemRowViewModel From(SessionLootItem item) => new()
+    internal void RefreshUses()
     {
-        Name = item.Name,
-        Disposition = item.Disposition,
-        Count = item.Count,
-        Uses = ItemUseIndex.Summary(item.Name),
-        ValueText = item.Disposition switch
+        if (SetProperty(ref _uses, ItemUseIndex.Summary(Name), nameof(Uses)))
+            RaisePropertyChanged(nameof(UsesVisibility));
+    }
+
+    public static SessionLootItemRowViewModel From(SessionLootItem item)
+    {
+        var row = new SessionLootItemRowViewModel
         {
-            "Sold" => SessionLootParser.FormatCopper(item.ValueCopper),
-            "Stored" => item.Note ?? "currency",
-            "Merged" => item.Note is null ? "merged" : $"→ {item.Note}",
-            _ => "—"
-        }
-    };
+            Name = item.Name,
+            Disposition = item.Disposition,
+            Count = item.Count,
+            ValueText = item.Disposition switch
+            {
+                "Sold" => SessionLootParser.FormatCopper(item.ValueCopper),
+                "Stored" => item.Note ?? "currency",
+                "Merged" => item.Note is null ? "merged" : $"→ {item.Note}",
+                _ => "—"
+            }
+        };
+        row.RefreshUses();
+        return row;
+    }
 }
 
 public sealed class WikiLootItemViewModel : ObservableObject
@@ -893,15 +920,21 @@ public sealed class WikiLootItemViewModel : ObservableObject
     private string _stats = string.Empty;
     private string _statsStatus = "Loading item info…";
     private string _uses = string.Empty;
+    private string? _usesError;
+    private IReadOnlyList<string> _recipes = [];
 
     public WikiLootItemViewModel(string name, string dropChance)
     {
         Name = name;
         DropChanceText = string.IsNullOrWhiteSpace(dropChance) ? "—" : dropChance;
+        RefreshUses();
     }
 
     public string Name { get; }
     public string DropChanceText { get; }
+    internal bool NeedsStats { get; private set; } = true;
+    internal bool NeedsUses { get; private set; } = true;
+    internal bool NeedsWikiDetails => NeedsStats || NeedsUses;
 
     public string Stats
     {
@@ -942,6 +975,7 @@ public sealed class WikiLootItemViewModel : ObservableObject
 
     public void ApplyStats(string stats, string? error)
     {
+        NeedsStats = !string.IsNullOrWhiteSpace(error);
         if (!string.IsNullOrWhiteSpace(stats))
         {
             Stats = stats;
@@ -953,15 +987,24 @@ public sealed class WikiLootItemViewModel : ObservableObject
         StatsStatus = string.IsNullOrWhiteSpace(error) ? "No item stats on wiki." : error;
     }
 
-    public void ApplyUses(string uses, string? error)
+    internal void ApplyUses(IReadOnlyList<string> recipes, string? error, bool completed)
     {
-        if (!string.IsNullOrWhiteSpace(uses))
-        {
-            Uses = uses;
-            return;
-        }
+        NeedsUses = !completed || !string.IsNullOrWhiteSpace(error);
+        _recipes = recipes;
+        _usesError = error;
+        RefreshUses();
+    }
 
-        Uses = string.IsNullOrWhiteSpace(error) ? string.Empty : error;
+    internal void RefreshUses()
+    {
+        var quests = ItemUseIndex.Summary(Name);
+        if (_recipes.Count > 0)
+        {
+            var recipes = "Recipes: " + string.Join(", ", _recipes);
+            Uses = quests.Length == 0 ? recipes : quests + Environment.NewLine + recipes;
+        }
+        else
+            Uses = quests.Length > 0 ? quests : _usesError ?? (NeedsUses ? string.Empty : "No known quest/recipe uses on wiki.");
     }
 }
 

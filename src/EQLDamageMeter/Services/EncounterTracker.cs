@@ -24,19 +24,9 @@ public sealed class AbilityAggregate(string name)
     }
 }
 
-public sealed class TargetAggregate(string name)
+public class OutgoingStats
 {
-    public string Name { get; } = name;
     public long Damage { get; set; }
-    public Dictionary<string, AbilityAggregate> Abilities { get; } = new(StringComparer.OrdinalIgnoreCase);
-}
-
-public sealed class CombatantAggregate(string name)
-{
-    public string Name { get; } = name;
-    public string? OwnerName { get; set; }
-    public long Damage { get; set; }
-    public int Hits { get; set; }
     public int MeleeHits { get; set; }
     public int SpellHits { get; set; }
     public int MeleeCriticalHits { get; set; }
@@ -44,37 +34,133 @@ public sealed class CombatantAggregate(string name)
     public long MeleeDamage { get; set; }
     public int MeleeHitMin { get; set; }
     public int MeleeHitMax { get; set; }
+    public int Misses { get; set; }
+    public int SpellFizzles { get; set; }
+    public int SpellResists { get; set; }
+    public int StunsLanded { get; set; }
+    public Dictionary<string, AbilityAggregate> Abilities { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    internal void RecordHit(DamageEvent damage)
+    {
+        Damage += damage.Amount;
+        if (damage.Category == DamageCategory.Melee)
+        {
+            MeleeHits++;
+            MeleeDamage += damage.Amount;
+            if (MeleeHitMin == 0 || damage.Amount < MeleeHitMin) MeleeHitMin = damage.Amount;
+            if (damage.Amount > MeleeHitMax) MeleeHitMax = damage.Amount;
+            if (damage.IsCritical) MeleeCriticalHits++;
+        }
+        else if (damage.Category is DamageCategory.Spell or DamageCategory.DamageOverTime)
+        {
+            SpellHits++;
+            if (damage.IsCritical) SpellCriticalHits++;
+        }
+    }
+
+    internal void CopyTotalsTo(OutgoingStats destination)
+    {
+        destination.Damage = Damage;
+        destination.MeleeHits = MeleeHits;
+        destination.SpellHits = SpellHits;
+        destination.MeleeCriticalHits = MeleeCriticalHits;
+        destination.SpellCriticalHits = SpellCriticalHits;
+        destination.MeleeDamage = MeleeDamage;
+        destination.MeleeHitMin = MeleeHitMin;
+        destination.MeleeHitMax = MeleeHitMax;
+        destination.Misses = Misses;
+        destination.SpellFizzles = SpellFizzles;
+        destination.SpellResists = SpellResists;
+        destination.StunsLanded = StunsLanded;
+    }
+}
+
+public sealed class TargetAggregate(string name) : OutgoingStats
+{
+    public string Name { get; } = name;
+    // Store only seconds with damage. Absolute seconds keep buckets valid when pending
+    // group damage is replayed and moves the encounter start backwards.
+    internal Dictionary<long, long> DamageBuckets { get; } = [];
+}
+
+internal struct DefensiveStats
+{
+    public long DamageTaken;
+    public int IncomingHits;
+    public int IncomingMeleeHits;
+    public int IncomingMisses;
+    public int Dodges;
+    public int Parries;
+    public int Blocks;
+    public int Ripostes;
+    public int Absorbed;
+    public int SpellAbsorbs;
+    public int IncomingSpellResists;
+
+    public void RecordHit(DamageEvent damage)
+    {
+        DamageTaken += damage.Amount;
+        IncomingHits++;
+        if (damage.Category == DamageCategory.Melee) IncomingMeleeHits++;
+    }
+
+    public void RecordOutcome(CombatOutcomeKind kind)
+    {
+        switch (kind)
+        {
+            case CombatOutcomeKind.DefensiveDodge: Dodges++; break;
+            case CombatOutcomeKind.DefensiveParry: Parries++; break;
+            case CombatOutcomeKind.DefensiveBlock: Blocks++; break;
+            case CombatOutcomeKind.DefensiveRiposte: Ripostes++; break;
+            case CombatOutcomeKind.DefensiveAbsorb: Absorbed++; break;
+            case CombatOutcomeKind.DefensiveSpellAbsorb: Absorbed++; SpellAbsorbs++; break;
+            case CombatOutcomeKind.DefensiveSpellResist: IncomingSpellResists++; break;
+            case CombatOutcomeKind.MissedAttack: IncomingMisses++; break;
+        }
+    }
+}
+
+internal sealed class IncomingSourceAggregate
+{
+    public DefensiveStats Stats;
+    public Dictionary<string, AbilityAggregate> Abilities { get; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+public sealed class CombatantAggregate(string name) : OutgoingStats
+{
+    public string Name { get; } = name;
+    public string? OwnerName { get; set; }
+    public int Hits { get; set; }
+    internal long TimelineStartSecond { get; set; }
     /// <summary>Damage dealt in each whole second since encounter start (index 0 = first second).</summary>
     public List<long> DamageBySecond { get; } = [];
     /// <summary>When pets are combined: owner-only per-second damage for dual-color graphs.</summary>
     public List<long> OwnerDamageBySecond { get; } = [];
     /// <summary>When pets are combined: pet-only per-second damage for dual-color graphs.</summary>
     public List<long> PetDamageBySecond { get; } = [];
-    public int Misses { get; set; }
-    public int SpellFizzles { get; set; }
-    public int SpellResists { get; set; }
-    public long DamageTaken { get; set; }
-    public int IncomingHits { get; set; }
-    public int IncomingMeleeHits { get; set; }
-    public int IncomingMisses { get; set; }
-    public int Dodges { get; set; }
-    public int Parries { get; set; }
-    public int Blocks { get; set; }
-    public int Ripostes { get; set; }
-    public int Absorbed { get; set; }
-    public int SpellAbsorbs { get; set; }
-    public int IncomingSpellResists { get; set; }
-    public int StunsLanded { get; set; }
+    internal List<(string Name, long Damage)> CombinedPets { get; } = [];
+    internal DefensiveStats Defense;
+    public long DamageTaken { get => Defense.DamageTaken; set => Defense.DamageTaken = value; }
+    public int IncomingHits { get => Defense.IncomingHits; set => Defense.IncomingHits = value; }
+    public int IncomingMeleeHits { get => Defense.IncomingMeleeHits; set => Defense.IncomingMeleeHits = value; }
+    public int IncomingMisses { get => Defense.IncomingMisses; set => Defense.IncomingMisses = value; }
+    public int Dodges { get => Defense.Dodges; set => Defense.Dodges = value; }
+    public int Parries { get => Defense.Parries; set => Defense.Parries = value; }
+    public int Blocks { get => Defense.Blocks; set => Defense.Blocks = value; }
+    public int Ripostes { get => Defense.Ripostes; set => Defense.Ripostes = value; }
+    public int Absorbed { get => Defense.Absorbed; set => Defense.Absorbed = value; }
+    public int SpellAbsorbs { get => Defense.SpellAbsorbs; set => Defense.SpellAbsorbs = value; }
+    public int IncomingSpellResists { get => Defense.IncomingSpellResists; set => Defense.IncomingSpellResists = value; }
     public int StunsTaken { get; set; }
     public long Healing { get; set; }
     public long PotentialHealing { get; set; }
     public int DirectHeals { get; set; }
     public int HealOverTimeTicks { get; set; }
     public int CriticalHeals { get; set; }
-    public Dictionary<string, AbilityAggregate> Abilities { get; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, AbilityAggregate> IncomingAbilities { get; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, AbilityAggregate> HealingAbilities { get; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, TargetAggregate> Targets { get; } = new(StringComparer.OrdinalIgnoreCase);
+    internal Dictionary<string, IncomingSourceAggregate> IncomingSources { get; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed record EncounterSnapshot(DateTime StartedAt, DateTime EndedAt,
@@ -89,9 +175,6 @@ public sealed class EncounterTracker(string localPlayerName)
 
     private static readonly Regex BeginsCastOrSong = new(
         @"^(?<source>You|.+?) begin(?:s)? (?:casting|singing) (?<spell>.+?)\.?$",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
-    private static readonly Regex ZoneEntered = new(
-        @"^You have entered (?<zone>.+)\.$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex Mesmerized = new(
         @"^(?<name>.+?) has been mesmerized\.$",
@@ -184,14 +267,14 @@ public sealed class EncounterTracker(string localPlayerName)
         {
             // Only a controlled/owned pet should become an encounter hostile. Player
             // members hitting allies must not extend fight timers or kill-grace state.
-            if (group.TryGetControlledPetOwner(damage.Source, out _) ||
-                group.TryGetPetOwner(damage.Source, out _))
+            var hostilePet = group.TryGetPetOwner(damage.Source, out _);
+            if (hostilePet)
             {
                 _hostileSources.Add(damage.Source);
                 _hostileTargets.Add(damage.Source);
                 _activeHostileTargets.Add(damage.Source);
             }
-            AddIncomingDamage(damage, group);
+            AddIncomingDamage(damage, group, hostilePet);
             return;
         }
 
@@ -200,16 +283,17 @@ public sealed class EncounterTracker(string localPlayerName)
         if (!isLocal && (damage.Target.Equals(localPlayerName, StringComparison.OrdinalIgnoreCase) ||
                          targetIsKnownMember && !sourceIsKnownMember))
         {
-            if (!damage.Source.Equals(LogLineParser.UnattributedNonMeleeSource,
-                    StringComparison.OrdinalIgnoreCase) &&
-                !damage.Source.Equals(LogLineParser.UnattributedDamageOverTimeSource,
-                    StringComparison.OrdinalIgnoreCase))
+            var sourceIsAttributed = !damage.Source.Equals(LogLineParser.UnattributedNonMeleeSource,
+                                         StringComparison.OrdinalIgnoreCase) &&
+                                     !damage.Source.Equals(LogLineParser.UnattributedDamageOverTimeSource,
+                                         StringComparison.OrdinalIgnoreCase);
+            if (sourceIsAttributed)
             {
                 _hostileSources.Add(damage.Source);
                 _hostileTargets.Add(damage.Source);
                 _activeHostileTargets.Add(damage.Source);
             }
-            AddIncomingDamage(damage, group);
+            AddIncomingDamage(damage, group, sourceIsAttributed);
             return;
         }
 
@@ -270,9 +354,9 @@ public sealed class EncounterTracker(string localPlayerName)
 
             _hostileSources.Add(outcome.Source);
             _hostileTargets.Add(outcome.Source);
-            _activeHostileTargets.Add(outcome.Source);
-            TouchPresence(outcome.Timestamp);
-            AddDefensiveOutcome(localPlayerName, outcome, group);
+            NoteHostileOutcome(outcome.Source, outcome.Timestamp);
+            AddDefensiveOutcome(localPlayerName, outcome, group,
+                !sourceIsEligible || group.TryGetPetOwner(outcome.Source, out _));
             return;
         }
 
@@ -293,8 +377,7 @@ public sealed class EncounterTracker(string localPlayerName)
         {
             Reset();
             _hostileTargets.Add(outcome.Target);
-            _activeHostileTargets.Add(outcome.Target);
-            TouchPresence(outcome.Timestamp);
+            NoteHostileOutcome(outcome.Target, outcome.Timestamp);
             AddOutcome(outcome, group);
             return;
         }
@@ -309,15 +392,14 @@ public sealed class EncounterTracker(string localPlayerName)
                 Reset();
             }
 
-            if (!friendlyFire || group.TryGetControlledPetOwner(outcome.Source, out _) ||
-                group.TryGetPetOwner(outcome.Source, out _))
+            var sourceIsHostile = !friendlyFire || group.TryGetPetOwner(outcome.Source, out _);
+            if (sourceIsHostile)
             {
                 _hostileSources.Add(outcome.Source);
                 _hostileTargets.Add(outcome.Source);
-                _activeHostileTargets.Add(outcome.Source);
-                TouchPresence(outcome.Timestamp);
+                NoteHostileOutcome(outcome.Source, outcome.Timestamp);
             }
-            AddDefensiveOutcome(outcome.Target, outcome, group);
+            AddDefensiveOutcome(outcome.Target, outcome, group, sourceIsHostile);
             return;
         }
 
@@ -328,8 +410,7 @@ public sealed class EncounterTracker(string localPlayerName)
         {
             if (outcome.Target is not null)
             {
-                _activeHostileTargets.Add(outcome.Target);
-                TouchPresence(outcome.Timestamp);
+                NoteHostileOutcome(outcome.Target, outcome.Timestamp);
             }
             AddOutcome(outcome, group);
             return;
@@ -337,6 +418,13 @@ public sealed class EncounterTracker(string localPlayerName)
 
         _pendingOutcomes.Add(outcome);
         _pendingOutcomes.RemoveAll(item => outcome.Timestamp - item.Timestamp > PendingRetention);
+    }
+
+    private void NoteHostileOutcome(string target, DateTime timestamp)
+    {
+        _activeHostileTargets.Add(target);
+        CompletionCandidateAt = null;
+        TouchPresence(timestamp);
     }
 
     public void ProcessHealing(HealingEvent healing, GroupStateTracker group)
@@ -369,13 +457,16 @@ public sealed class EncounterTracker(string localPlayerName)
         GetOrCreateAbility(combatant.HealingAbilities, healing.Ability).Damage += healing.Amount;
     }
 
-    public void ApplyGroupChange(GroupChange change)
+    public void ApplyGroupChange(GroupChange change, DateTime timestamp)
     {
         if (change.Kind == GroupChangeKind.PetControlled && change.Member is not null)
         {
             _hostileTargets.Remove(change.Member);
-            _activeHostileTargets.Remove(change.Member);
+            var stoppedFighting = _activeHostileTargets.Remove(change.Member);
             _hostileSources.Remove(change.Member);
+            stoppedFighting |= _mezHeldUntil.Remove(change.Member);
+            if (stoppedFighting && StartedAt.HasValue && !IsFinalized)
+                NoteHostileResolved(timestamp);
             // A new control period must not inherit damage or outcomes queued while
             // this same NPC name was hostile after an earlier Charm break.
             _pending.RemoveAll(item => item.Source.Equals(change.Member, StringComparison.OrdinalIgnoreCase));
@@ -438,12 +529,9 @@ public sealed class EncounterTracker(string localPlayerName)
             return;
         }
 
-        var zone = ZoneEntered.Match(message);
-        if (zone.Success)
+        if (ZoneLogMessage.IsEntrance(message))
         {
-            var zoneName = zone.Groups["zone"].Value.Trim();
-            if (!zoneName.Contains("levitation", StringComparison.OrdinalIgnoreCase))
-                BeginZoneStay(timestamp);
+            BeginZoneStay(timestamp);
             return;
         }
 
@@ -507,6 +595,11 @@ public sealed class EncounterTracker(string localPlayerName)
         // same name, so a kill message cannot safely prove that combat has ended.
         // Give another same-named target a short window to produce combat before
         // treating the name-only death message as encounter completion.
+        NoteHostileResolved(timestamp);
+    }
+
+    private void NoteHostileResolved(DateTime timestamp)
+    {
         TouchPresence(timestamp);
         PruneMezHolds(timestamp);
         if (_activeHostileTargets.Count == 0 && !HasMezHold())
@@ -542,8 +635,7 @@ public sealed class EncounterTracker(string localPlayerName)
         if (IsFinalized) return;
         if (IsReadyToClose(now))
         {
-            var closeAt = CompletionCandidateAt ?? LastDamageAt ?? _lastPresenceAt ?? now;
-            FinalizeEncounter(closeAt);
+            FinalizeEncounter(CompletionTime(now));
         }
     }
 
@@ -553,10 +645,15 @@ public sealed class EncounterTracker(string localPlayerName)
     {
         if (!IsFinalized && IsReadyToClose(timestamp))
         {
-            var closeAt = CompletionCandidateAt ?? LastDamageAt ?? _lastPresenceAt ?? timestamp;
-            FinalizeEncounter(closeAt);
+            FinalizeEncounter(CompletionTime(timestamp));
         }
     }
+
+    private DateTime CompletionTime(DateTime fallback) =>
+        CompletionCandidateAt ?? LastDamageAt ?? _lastPresenceAt ?? fallback;
+
+    internal DateTime? GetClosingTime(DateTime now) =>
+        IsFinalized ? EndedAt : IsReadyToClose(now) ? CompletionTime(now) : null;
 
     private bool IsReadyToClose(DateTime now)
     {
@@ -615,12 +712,12 @@ public sealed class EncounterTracker(string localPlayerName)
         return total;
     }
 
-    public EncounterSnapshot? CreateSnapshot(DateTime now)
+    public EncounterSnapshot? CreateSnapshot(DateTime now, GroupStateTracker? group = null)
     {
         if (!StartedAt.HasValue) return null;
         var end = IsFinalized ? EndedAt ?? LastDamageAt ?? StartedAt.Value : CompletionCandidateAt ?? now;
         return new EncounterSnapshot(StartedAt.Value, end,
-            _combatants.Values.Concat(_retiredCombatants).Select(CloneCombatant).ToArray(),
+            _combatants.Values.Concat(_retiredCombatants).Select(item => CloneCombatant(item, group)).ToArray(),
             _hostileTargets.OrderBy(name => name).ToArray());
     }
 
@@ -674,45 +771,17 @@ public sealed class EncounterTracker(string localPlayerName)
             damage.Amount));
         PruneRollingEvents(damage.Timestamp);
 
-        combatant.Damage += damage.Amount;
         combatant.Hits++;
-        if (damage.Category == DamageCategory.Melee)
-        {
-            combatant.MeleeHits++;
-            combatant.MeleeDamage += damage.Amount;
-            if (combatant.MeleeHitMin == 0 || damage.Amount < combatant.MeleeHitMin)
-                combatant.MeleeHitMin = damage.Amount;
-            if (damage.Amount > combatant.MeleeHitMax)
-                combatant.MeleeHitMax = damage.Amount;
-            if (damage.IsCritical) combatant.MeleeCriticalHits++;
-        }
-        else if (damage.Category is DamageCategory.Spell or DamageCategory.DamageOverTime)
-        {
-            combatant.SpellHits++;
-            if (damage.IsCritical) combatant.SpellCriticalHits++;
-        }
-
-        RecordDamageBySecond(combatant, damage.Timestamp, damage.Amount);
+        combatant.RecordHit(damage);
+        var target = GetOrCreateTarget(combatant, damage.Target);
+        target.RecordHit(damage);
+        RecordDamageBySecond(combatant, target, damage.Timestamp, damage.Amount);
 
         var abilityName = AbilityListName(damage);
-        var ability = GetOrCreateAbility(combatant.Abilities, abilityName);
-        ability.Damage += damage.Amount;
-        ability.Hits++;
-        if (damage.Category == DamageCategory.Spell && !TryConsumeMatchingCast(damage))
-        {
-            ability.ProcHits++;
-            ability.ProcDamage += damage.Amount;
-        }
-
-        if (!combatant.Targets.TryGetValue(damage.Target, out var target))
-        {
-            target = new TargetAggregate(damage.Target);
-            combatant.Targets[damage.Target] = target;
-        }
-        target.Damage += damage.Amount;
-        var targetAbility = GetOrCreateAbility(target.Abilities, abilityName);
-        targetAbility.Damage += damage.Amount;
-        targetAbility.Hits++;
+        var abilityKey = SpellNameNormalizer.GetFamilyName(abilityName);
+        var isProc = damage.Category == DamageCategory.Spell && !TryConsumeMatchingCast(damage);
+        RecordAbilityHit(GetOrCreateAbility(combatant.Abilities, abilityName, abilityKey), damage.Amount, isProc);
+        RecordAbilityHit(GetOrCreateAbility(target.Abilities, abilityName, abilityKey), damage.Amount, isProc);
 
         ReplayPendingOutcomes(damage, group);
     }
@@ -736,6 +805,9 @@ public sealed class EncounterTracker(string localPlayerName)
     {
         group.TryGetPetOwner(outcome.Source, out var owner);
         var combatant = GetOrCreateCombatant(outcome.Source, owner);
+        var target = outcome.Target is not null && outcome.Kind != CombatOutcomeKind.DefensiveSpellResist
+            ? GetOrCreateTarget(combatant, outcome.Target)
+            : null;
 
         switch (outcome.Kind)
         {
@@ -745,19 +817,20 @@ public sealed class EncounterTracker(string localPlayerName)
             case CombatOutcomeKind.DefensiveBlock:
             case CombatOutcomeKind.DefensiveRiposte:
             case CombatOutcomeKind.DefensiveAbsorb:
-                combatant.Misses++;
-                break;
             case CombatOutcomeKind.DefensiveSpellAbsorb:
                 combatant.Misses++;
+                if (target is not null) target.Misses++;
                 break;
             case CombatOutcomeKind.SpellFizzle:
                 combatant.SpellFizzles++;
+                if (target is not null) target.SpellFizzles++;
                 ConsumeLatestCast(outcome.Source, outcome.Timestamp);
                 break;
             case CombatOutcomeKind.SpellResist:
                 combatant.SpellResists++;
+                if (target is not null) target.SpellResists++;
                 if (!ExplainSpellFiring(outcome.Source, outcome.Ability, outcome.Timestamp))
-                    NoteUnexplainedSpellProc(combatant, outcome.Ability);
+                    NoteUnexplainedSpellProc(combatant, target, outcome.Ability);
                 break;
         }
     }
@@ -789,7 +862,9 @@ public sealed class EncounterTracker(string localPlayerName)
                 stunCaster is not null)
             {
                 group.TryGetPetOwner(stunCaster, out var stunCasterOwner);
-                GetOrCreateCombatant(stunCaster, stunCasterOwner).StunsLanded++;
+                var combatant = GetOrCreateCombatant(stunCaster, stunCasterOwner);
+                combatant.StunsLanded++;
+                GetOrCreateTarget(combatant, target).StunsLanded++;
                 return;
             }
 
@@ -805,7 +880,9 @@ public sealed class EncounterTracker(string localPlayerName)
         }
 
         group.TryGetPetOwner(caster, out var casterOwner);
-        GetOrCreateCombatant(caster, casterOwner).StunsLanded++;
+        var attacker = GetOrCreateCombatant(caster, casterOwner);
+        attacker.StunsLanded++;
+        GetOrCreateTarget(attacker, target).StunsLanded++;
     }
 
     /// <summary>
@@ -821,18 +898,22 @@ public sealed class EncounterTracker(string localPlayerName)
                group.IsConfirmedMemberOrPet(source);
     }
 
-    private void AddIncomingDamage(DamageEvent damage, GroupStateTracker group)
+    private void AddIncomingDamage(DamageEvent damage, GroupStateTracker group, bool sourceIsHostile)
     {
         TouchEncounter(damage.Timestamp);
         group.TryGetPetOwner(damage.Target, out var owner);
         var defender = GetOrCreateCombatant(damage.Target, owner);
 
-        defender.DamageTaken += damage.Amount;
-        defender.IncomingHits++;
-        if (damage.Category == DamageCategory.Melee) defender.IncomingMeleeHits++;
-        var incoming = GetOrCreateAbility(defender.IncomingAbilities, AbilityListName(damage));
-        incoming.Damage += damage.Amount;
-        incoming.Hits++;
+        var abilityName = AbilityListName(damage);
+        var abilityKey = SpellNameNormalizer.GetFamilyName(abilityName);
+        defender.Defense.RecordHit(damage);
+        RecordAbilityHit(GetOrCreateAbility(defender.IncomingAbilities, abilityName, abilityKey), damage.Amount);
+        if (sourceIsHostile)
+        {
+            var incoming = GetOrCreateIncomingSource(defender, damage.Source);
+            incoming.Stats.RecordHit(damage);
+            RecordAbilityHit(GetOrCreateAbility(incoming.Abilities, abilityName, abilityKey), damage.Amount);
+        }
     }
 
     private static bool IsLocalCastFailure(string message) =>
@@ -877,7 +958,8 @@ public sealed class EncounterTracker(string localPlayerName)
     /// ability has already landed as unexplained spell damage this fight (Earthshaker
     /// Earthquake). Bard-song DoT resists and resist-only debuffs (Blade Dance) are not procs.
     /// </summary>
-    private static void NoteUnexplainedSpellProc(CombatantAggregate combatant, string abilityName)
+    private static void NoteUnexplainedSpellProc(CombatantAggregate combatant, TargetAggregate? target,
+        string abilityName)
     {
         if (string.IsNullOrWhiteSpace(abilityName)) return;
         if (SpellDataCatalog.LooksLikeBardSongName(abilityName)) return;
@@ -886,6 +968,7 @@ public sealed class EncounterTracker(string localPlayerName)
         if (ability.ProcDamage <= 0) return;
         if (ability.Damage > ability.ProcDamage) return;
         ability.ProcHits++;
+        if (target is not null) GetOrCreateAbility(target.Abilities, abilityName, key).ProcHits++;
     }
 
     private void ConsumeLatestCast(string source, DateTime timestamp)
@@ -930,9 +1013,9 @@ public sealed class EncounterTracker(string localPlayerName)
         string.IsNullOrWhiteSpace(damage.AbilityRow) ? damage.Ability : damage.AbilityRow;
 
     private static AbilityAggregate GetOrCreateAbility(Dictionary<string, AbilityAggregate> abilities,
-        string abilityName)
+        string abilityName, string? key = null)
     {
-        var key = SpellNameNormalizer.GetFamilyName(abilityName);
+        key ??= SpellNameNormalizer.GetFamilyName(abilityName);
         if (!abilities.TryGetValue(key, out var ability))
         {
             ability = new AbilityAggregate(abilityName);
@@ -946,45 +1029,64 @@ public sealed class EncounterTracker(string localPlayerName)
         return ability;
     }
 
-    private void AddDefensiveOutcome(string defenderName, CombatOutcomeEvent outcome, GroupStateTracker group)
+    private static void RecordAbilityHit(AbilityAggregate ability, int amount, bool isProc = false)
+    {
+        ability.Damage += amount;
+        ability.Hits++;
+        if (!isProc) return;
+        ability.ProcHits++;
+        ability.ProcDamage += amount;
+    }
+
+    private static TargetAggregate GetOrCreateTarget(CombatantAggregate combatant, string name)
+    {
+        if (!combatant.Targets.TryGetValue(name, out var target))
+            combatant.Targets[name] = target = new TargetAggregate(name);
+        return target;
+    }
+
+    private static IncomingSourceAggregate GetOrCreateIncomingSource(CombatantAggregate defender, string name)
+    {
+        if (!defender.IncomingSources.TryGetValue(name, out var incoming))
+            defender.IncomingSources[name] = incoming = new IncomingSourceAggregate();
+        return incoming;
+    }
+
+    private void AddDefensiveOutcome(string defenderName, CombatOutcomeEvent outcome, GroupStateTracker group,
+        bool sourceIsHostile)
     {
         group.TryGetPetOwner(defenderName, out var owner);
         var defender = GetOrCreateCombatant(defenderName, owner);
-
-        switch (outcome.Kind)
+        defender.Defense.RecordOutcome(outcome.Kind);
+        if (sourceIsHostile && outcome.Kind is
+            (CombatOutcomeKind.DefensiveDodge or CombatOutcomeKind.DefensiveParry or CombatOutcomeKind.DefensiveBlock or
+             CombatOutcomeKind.DefensiveRiposte or CombatOutcomeKind.DefensiveAbsorb or
+             CombatOutcomeKind.DefensiveSpellAbsorb or CombatOutcomeKind.DefensiveSpellResist or
+             CombatOutcomeKind.MissedAttack))
         {
-            case CombatOutcomeKind.DefensiveDodge:
-                defender.Dodges++;
-                break;
-            case CombatOutcomeKind.DefensiveParry:
-                defender.Parries++;
-                break;
-            case CombatOutcomeKind.DefensiveBlock:
-                defender.Blocks++;
-                break;
-            case CombatOutcomeKind.DefensiveRiposte:
-                defender.Ripostes++;
-                break;
-            case CombatOutcomeKind.DefensiveAbsorb:
-                defender.Absorbed++;
-                break;
-            case CombatOutcomeKind.DefensiveSpellAbsorb:
-                defender.Absorbed++;
-                defender.SpellAbsorbs++;
-                break;
-            case CombatOutcomeKind.DefensiveSpellResist:
-                defender.IncomingSpellResists++;
-                break;
-            case CombatOutcomeKind.MissedAttack:
-                defender.IncomingMisses++;
-                break;
+            GetOrCreateIncomingSource(defender, outcome.Source).Stats.RecordOutcome(outcome.Kind);
         }
     }
 
     private void TouchEncounter(DateTime timestamp)
     {
         CompletionCandidateAt = null;
-        StartedAt = !StartedAt.HasValue || timestamp < StartedAt ? timestamp : StartedAt;
+        if (StartedAt is { } start && timestamp < start)
+        {
+            var newOrigin = WholeSecond(timestamp);
+            var shift = (int)(WholeSecond(start) - newOrigin);
+            if (shift > 0)
+            {
+                var leadingZeros = new long[shift];
+                foreach (var combatant in _combatants.Values.Concat(_retiredCombatants))
+                {
+                    if (combatant.DamageBySecond.Count > 0)
+                        combatant.DamageBySecond.InsertRange(0, leadingZeros);
+                    combatant.TimelineStartSecond = newOrigin;
+                }
+            }
+            StartedAt = timestamp;
+        }
         LastDamageAt = !LastDamageAt.HasValue || timestamp > LastDamageAt ? timestamp : LastDamageAt;
         TouchPresence(timestamp);
     }
@@ -995,7 +1097,14 @@ public sealed class EncounterTracker(string localPlayerName)
             ? timestamp
             : _lastPresenceAt;
         if (!StartedAt.HasValue)
+        {
             StartedAt = timestamp;
+            var origin = WholeSecond(timestamp);
+            // Friendly outcomes can create a defense-only row before any mob
+            // engages. Give those rows the origin of the eventual pull as well.
+            foreach (var combatant in _combatants.Values.Concat(_retiredCombatants))
+                combatant.TimelineStartSecond = origin;
+        }
     }
 
     private void BeginZoneStay(DateTime timestamp)
@@ -1005,13 +1114,18 @@ public sealed class EncounterTracker(string localPlayerName)
         Reset();
     }
 
-    private void RecordDamageBySecond(CombatantAggregate combatant, DateTime timestamp, int amount)
+    private static long WholeSecond(DateTime timestamp) => timestamp.Ticks / TimeSpan.TicksPerSecond;
+
+    private static void RecordDamageBySecond(CombatantAggregate combatant, TargetAggregate target,
+        DateTime timestamp, int amount)
     {
-        if (!StartedAt.HasValue || amount <= 0) return;
-        var second = Math.Max(0, (int)(timestamp - StartedAt.Value).TotalSeconds);
+        if (amount <= 0) return;
+        var bucket = WholeSecond(timestamp);
+        var second = (int)(bucket - combatant.TimelineStartSecond);
         while (combatant.DamageBySecond.Count <= second)
             combatant.DamageBySecond.Add(0);
         combatant.DamageBySecond[second] += amount;
+        target.DamageBuckets[bucket] = target.DamageBuckets.GetValueOrDefault(bucket) + amount;
     }
 
     private CombatantAggregate GetOrCreateCombatant(string name, string? owner)
@@ -1022,7 +1136,11 @@ public sealed class EncounterTracker(string localPlayerName)
             return combatant;
         }
 
-        combatant = ReactivateRetiredCombatant(name, owner) ?? new CombatantAggregate(name) { OwnerName = owner };
+        combatant = ReactivateRetiredCombatant(name, owner) ?? new CombatantAggregate(name)
+        {
+            OwnerName = owner,
+            TimelineStartSecond = StartedAt is { } start ? WholeSecond(start) : 0
+        };
         _combatants[name] = combatant;
         return combatant;
     }
@@ -1061,35 +1179,22 @@ public sealed class EncounterTracker(string localPlayerName)
         _mezHeldUntil.Clear();
     }
 
-    private CombatantAggregate CloneCombatant(CombatantAggregate source)
+    private static CombatantAggregate CloneCombatant(CombatantAggregate source, GroupStateTracker? group)
     {
+        var owner = source.OwnerName;
+        if (string.IsNullOrWhiteSpace(owner) && group is not null &&
+            group.TryGetPetOwner(source.Name, out var inferred) &&
+            !source.Name.Equals(inferred, StringComparison.OrdinalIgnoreCase))
+        {
+            owner = inferred;
+        }
+
         var clone = new CombatantAggregate(source.Name)
         {
-            OwnerName = source.OwnerName,
-            Damage = source.Damage,
+            OwnerName = owner,
             Hits = source.Hits,
-            MeleeHits = source.MeleeHits,
-            SpellHits = source.SpellHits,
-            MeleeCriticalHits = source.MeleeCriticalHits,
-            SpellCriticalHits = source.SpellCriticalHits,
-            MeleeDamage = source.MeleeDamage,
-            MeleeHitMin = source.MeleeHitMin,
-            MeleeHitMax = source.MeleeHitMax,
-            Misses = source.Misses,
-            SpellFizzles = source.SpellFizzles,
-            SpellResists = source.SpellResists,
-            DamageTaken = source.DamageTaken,
-            IncomingHits = source.IncomingHits,
-            IncomingMeleeHits = source.IncomingMeleeHits,
-            IncomingMisses = source.IncomingMisses,
-            Dodges = source.Dodges,
-            Parries = source.Parries,
-            Blocks = source.Blocks,
-            Ripostes = source.Ripostes,
-            Absorbed = source.Absorbed,
-            SpellAbsorbs = source.SpellAbsorbs,
-            IncomingSpellResists = source.IncomingSpellResists,
-            StunsLanded = source.StunsLanded,
+            TimelineStartSecond = source.TimelineStartSecond,
+            Defense = source.Defense,
             StunsTaken = source.StunsTaken,
             Healing = source.Healing,
             PotentialHealing = source.PotentialHealing,
@@ -1097,22 +1202,33 @@ public sealed class EncounterTracker(string localPlayerName)
             HealOverTimeTicks = source.HealOverTimeTicks,
             CriticalHeals = source.CriticalHeals
         };
-        if (source.DamageBySecond.Count > 0)
-            clone.DamageBySecond.AddRange(source.DamageBySecond);
-        foreach (var ability in source.Abilities.Values)
-            clone.Abilities[SpellNameNormalizer.GetFamilyName(ability.Name)] = CloneAbility(ability);
-        foreach (var ability in source.IncomingAbilities.Values)
-            clone.IncomingAbilities[SpellNameNormalizer.GetFamilyName(ability.Name)] = CloneAbility(ability);
-        foreach (var ability in source.HealingAbilities.Values)
-            clone.HealingAbilities[SpellNameNormalizer.GetFamilyName(ability.Name)] = CloneAbility(ability);
-        foreach (var target in source.Targets.Values)
+        source.CopyTotalsTo(clone);
+        clone.DamageBySecond.AddRange(source.DamageBySecond);
+        CloneAbilities(source.Abilities, clone.Abilities);
+        CloneAbilities(source.IncomingAbilities, clone.IncomingAbilities);
+        CloneAbilities(source.HealingAbilities, clone.HealingAbilities);
+        foreach (var (name, target) in source.Targets)
         {
-            var targetClone = new TargetAggregate(target.Name) { Damage = target.Damage };
-            foreach (var ability in target.Abilities.Values)
-                targetClone.Abilities[SpellNameNormalizer.GetFamilyName(ability.Name)] = CloneAbility(ability);
-            clone.Targets[target.Name] = targetClone;
+            var targetClone = new TargetAggregate(target.Name);
+            target.CopyTotalsTo(targetClone);
+            CloneAbilities(target.Abilities, targetClone.Abilities);
+            foreach (var bucket in target.DamageBuckets) targetClone.DamageBuckets.Add(bucket.Key, bucket.Value);
+            clone.Targets.Add(name, targetClone);
+        }
+        foreach (var (name, incoming) in source.IncomingSources)
+        {
+            var incomingClone = new IncomingSourceAggregate { Stats = incoming.Stats };
+            CloneAbilities(incoming.Abilities, incomingClone.Abilities);
+            clone.IncomingSources.Add(name, incomingClone);
         }
         return clone;
+    }
+
+    private static void CloneAbilities(Dictionary<string, AbilityAggregate> source,
+        Dictionary<string, AbilityAggregate> destination)
+    {
+        foreach (var (key, ability) in source)
+            destination.Add(key, CloneAbility(ability));
     }
 
     private static AbilityAggregate CloneAbility(AbilityAggregate source) => new(source.Name)

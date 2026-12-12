@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -20,8 +21,22 @@ public partial class QuestNameSearchBox : UserControl
     private bool _updatingFromControl;
     private bool _updatingFromSource;
     private bool _applyingSuggestion;
+    private QuestTrackerViewModel? _questTracker;
 
-    public QuestNameSearchBox() => InitializeComponent();
+    public QuestNameSearchBox()
+    {
+        InitializeComponent();
+        Loaded += (_, _) => AttachTracker(ResolveTracker());
+        Unloaded += (_, _) =>
+        {
+            AttachTracker(null);
+            CloseSuggestions();
+        };
+        DataContextChanged += (_, _) =>
+        {
+            if (IsLoaded) AttachTracker(ResolveTracker());
+        };
+    }
 
     public string Text
     {
@@ -50,6 +65,10 @@ public partial class QuestNameSearchBox : UserControl
         {
             control._updatingFromSource = false;
         }
+        if (control.InputBox.IsKeyboardFocused)
+            control.RefreshSuggestions();
+        else
+            control.CloseSuggestions();
     }
 
     private void InputBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -58,7 +77,7 @@ public partial class QuestNameSearchBox : UserControl
         _updatingFromControl = true;
         try
         {
-            Text = InputBox.Text ?? string.Empty;
+            SetCurrentValue(TextProperty, InputBox.Text ?? string.Empty);
         }
         finally
         {
@@ -96,18 +115,16 @@ public partial class QuestNameSearchBox : UserControl
             return;
         }
 
-        if (e.Key is Key.Enter or Key.Tab && SuggestionPopup.IsOpen)
+        if (e.Key is Key.Enter or Key.Tab && SuggestionPopup.IsOpen &&
+            SuggestionList.SelectedItem is string selected)
         {
-            var selected = SuggestionList.SelectedItem as string
-                           ?? SuggestionList.Items.OfType<string>().FirstOrDefault();
-            if (selected is not null)
-            {
-                ApplySuggestion(selected);
-                e.Handled = e.Key == Key.Enter;
-            }
+            ApplySuggestion(selected);
+            e.Handled = e.Key == Key.Enter;
         }
-        else if (e.Key == Key.Enter)
+
+        if (e.Key == Key.Enter && !e.Handled)
         {
+            CloseSuggestions();
             RaiseEvent(new RoutedEventArgs(SuggestionChosenEvent));
             e.Handled = true;
         }
@@ -206,14 +223,44 @@ public partial class QuestNameSearchBox : UserControl
     }
 
     private IReadOnlyList<string> ResolveSuggestions(string query)
+        => ResolveTracker()?.FindMatches(query) ?? [];
+
+    private QuestTrackerViewModel? ResolveTracker()
     {
         if (DataContext is QuestTrackerViewModel quest)
-            return quest.FindMatches(query);
+            return quest;
 
-        if (Window.GetWindow(this)?.DataContext is MainViewModel main)
-            return main.QuestTracker.FindMatches(query);
+        return (Window.GetWindow(this)?.DataContext as MainViewModel)?.QuestTracker;
+    }
 
-        return [];
+    private void AttachTracker(QuestTrackerViewModel? questTracker)
+    {
+        if (ReferenceEquals(_questTracker, questTracker)) return;
+        if (_questTracker is not null)
+        {
+            _questTracker.AmbiguousSearchSubmitted -= OnAmbiguousSearchSubmitted;
+            PropertyChangedEventManager.RemoveHandler(_questTracker, OnCatalogChanged,
+                nameof(QuestTrackerViewModel.CatalogSummary));
+        }
+        _questTracker = questTracker;
+        if (_questTracker is not null)
+        {
+            _questTracker.AmbiguousSearchSubmitted += OnAmbiguousSearchSubmitted;
+            PropertyChangedEventManager.AddHandler(_questTracker, OnCatalogChanged,
+                nameof(QuestTrackerViewModel.CatalogSummary));
+        }
+    }
+
+    private void OnAmbiguousSearchSubmitted(object? sender, EventArgs e)
+    {
+        // Applies to keyboard submit and the separate Open button.
+        InputBox.Focus();
+        RefreshSuggestions();
+    }
+
+    private void OnCatalogChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (InputBox.IsKeyboardFocused) RefreshSuggestions();
     }
 
     private static ListBoxItem? FindListBoxItem(DependencyObject? current)

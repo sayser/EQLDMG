@@ -4,29 +4,30 @@ using System.Text;
 
 namespace EQLDamageMeter.Services;
 
-public sealed record LogMonitorStart(long ResumePosition, bool DiscardInitialPartialLine);
+// The replay ends (exclusively) at ResumePosition. A bounded incomplete line at
+// capture is owned by the monitor, but is marked context-only for its consumers.
+public sealed record LogMonitorStart(long ResumePosition, bool StartsWithPartialLine = false,
+    bool DiscardInitialPartialLine = false);
 
 public sealed class LogFileMonitor : IAsyncDisposable
 {
     private const int MaxLogLineBytes = 64 * 1024;
     private static readonly UTF8Encoding LogEncoding = new(false, false);
     private readonly string _path;
-    private readonly Func<string, CancellationToken, Task> _onLine;
+    private readonly Func<string, bool, CancellationToken, Task> _onLine;
     private readonly Func<bool, Task>? _onHealthChanged;
-    private readonly long _initialPosition;
-    private readonly bool _discardInitialPartialLine;
+    private readonly LogMonitorStart _start;
     private bool? _lastReportedHealth;
     private CancellationTokenSource? _cancellation;
     private Task? _monitorTask;
 
-    public LogFileMonitor(string path, long initialPosition, Func<string, CancellationToken, Task> onLine,
-        Func<bool, Task>? onHealthChanged = null, bool discardInitialPartialLine = false)
+    public LogFileMonitor(string path, LogMonitorStart start, Func<string, bool, CancellationToken, Task> onLine,
+        Func<bool, Task>? onHealthChanged = null)
     {
         _path = path;
-        _initialPosition = initialPosition;
+        _start = start;
         _onLine = onLine;
         _onHealthChanged = onHealthChanged;
-        _discardInitialPartialLine = discardInitialPartialLine;
     }
 
     public static async Task<LogMonitorStart> CaptureLiveStartAsync(string path,
@@ -36,12 +37,29 @@ public sealed class LogFileMonitor : IAsyncDisposable
             FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.Asynchronous | FileOptions.RandomAccess);
 
         var endPosition = stream.Length;
-        if (endPosition == 0) return new LogMonitorStart(0, false);
+        if (endPosition == 0) return new LogMonitorStart(0);
 
         stream.Position = endPosition - 1;
         var finalByte = new byte[1];
-        var read = await stream.ReadAsync(finalByte, cancellationToken);
-        return new LogMonitorStart(endPosition, read == 1 && finalByte[0] != (byte)'\n');
+        await stream.ReadExactlyAsync(finalByte, cancellationToken);
+        if (finalByte[0] == (byte)'\n') return new LogMonitorStart(endPosition);
+
+        var buffer = new byte[4 * 1024];
+        var earliest = Math.Max(0, endPosition - MaxLogLineBytes - 1);
+        var cursor = endPosition;
+        while (cursor > earliest)
+        {
+            var start = Math.Max(earliest, cursor - buffer.Length);
+            var length = (int)(cursor - start);
+            stream.Position = start;
+            await stream.ReadExactlyAsync(buffer.AsMemory(0, length), cancellationToken);
+            var newline = buffer.AsSpan(0, length).LastIndexOf((byte)'\n');
+            if (newline >= 0) return new LogMonitorStart(start + newline + 1, StartsWithPartialLine: true);
+            cursor = start;
+        }
+        return endPosition <= MaxLogLineBytes
+            ? new LogMonitorStart(0, StartsWithPartialLine: true)
+            : new LogMonitorStart(endPosition, DiscardInitialPartialLine: true);
     }
 
     public void Start()
@@ -53,11 +71,12 @@ public sealed class LogFileMonitor : IAsyncDisposable
 
     private async Task MonitorAsync(CancellationToken cancellationToken)
     {
-        var position = _initialPosition;
+        var position = _start.ResumePosition;
         var pending = new List<byte>(512);
         var buffer = new byte[32 * 1024];
         var discardOversizedLine = false;
-        var discardInitialPartialLine = _discardInitialPartialLine;
+        var discardInitialPartialLine = _start.DiscardInitialPartialLine;
+        var startsWithPartialLine = _start.StartsWithPartialLine;
         FileStream? stream = null;
         DateTime? openedCreationUtc = null;
         var nextIdentityCheckUtc = DateTime.UtcNow;
@@ -89,6 +108,7 @@ public sealed class LogFileMonitor : IAsyncDisposable
                             pending.Clear();
                             discardOversizedLine = false;
                             discardInitialPartialLine = position > 0;
+                            startsWithPartialLine = false;
                             continue;
                         }
                     }
@@ -99,6 +119,7 @@ public sealed class LogFileMonitor : IAsyncDisposable
                         pending.Clear();
                         discardOversizedLine = false;
                         discardInitialPartialLine = false;
+                        startsWithPartialLine = false;
                     }
 
                     if (stream.Position != position)
@@ -120,16 +141,18 @@ public sealed class LogFileMonitor : IAsyncDisposable
                                 {
                                     pending.Clear();
                                     discardInitialPartialLine = false;
+                                    startsWithPartialLine = false;
                                     continue;
                                 }
                                 if (pending.Count > 0 && pending[^1] == (byte)'\r') pending.RemoveAt(pending.Count - 1);
                                 if (!discardOversizedLine && pending.Count > 0)
                                 {
-                                    var line = LogEncoding.GetString(CollectionsMarshal.AsSpan(pending));
-                                    await _onLine(line, cancellationToken);
+                                    var line = LogEncoding.GetString(CollectionsMarshal.AsSpan(pending)).TrimStart('\uFEFF');
+                                    await _onLine(line, startsWithPartialLine, cancellationToken);
                                 }
                                 pending.Clear();
                                 discardOversizedLine = false;
+                                startsWithPartialLine = false;
                             }
                             else if (!discardInitialPartialLine && !discardOversizedLine)
                             {

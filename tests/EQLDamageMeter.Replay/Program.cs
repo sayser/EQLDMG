@@ -240,7 +240,7 @@ internal static class Program
             if (parsed.Damage is not null) group.ObserveDamage(parsed.Damage);
             if (parsed.Outcome is not null) group.ObserveOutcome(parsed.Outcome);
 
-            encounter.ApplyGroupChange(change);
+            encounter.ApplyGroupChange(change, parsed.Timestamp);
             encounter.ProcessMessage(parsed.Timestamp, parsed.Message);
             if (parsed.Damage is not null) encounter.Process(parsed.Damage, group);
             if (parsed.Healing is not null) encounter.ProcessHealing(parsed.Healing, group);

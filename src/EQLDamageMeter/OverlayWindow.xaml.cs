@@ -3,6 +3,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using EQLDamageMeter.Services;
+using EQLDamageMeter.ViewModels;
 
 namespace EQLDamageMeter;
 
@@ -62,9 +63,18 @@ public partial class OverlayWindow : Window
         while (element is not null)
         {
             if (element is ButtonBase or ScrollBar or Thumb or ResizeGrip) return true;
-            element = VisualTreeHelper.GetParent(element);
+            element = element is FrameworkContentElement content
+                ? content.Parent
+                : element is Visual ? VisualTreeHelper.GetParent(element) : null;
         }
         return false;
+    }
+
+    private void CombatantHeader_Click(object sender, RoutedEventArgs e)
+    {
+        if (!OverlayClickThrough.IsLocked(this) && sender is ToggleButton { DataContext: CombatantViewModel actor }
+            && DataContext is MainViewModel viewModel)
+            viewModel.ToggleDpsOverlayDetails(actor);
     }
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();

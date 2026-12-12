@@ -1,0 +1,168 @@
+<UserControl x:Class="EQLDamageMeter.Controls.RaidTrackerPanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <UserControl.Resources>
+        <Style x:Key="RaidCell" TargetType="Border">
+            <Setter Property="Background" Value="#111F30" />
+            <Setter Property="BorderBrush" Value="#31485C" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="5" />
+            <Setter Property="Padding" Value="8,5" />
+            <Setter Property="Margin" Value="2" />
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding State}" Value="Locked">
+                    <Setter Property="Background" Value="#45282A" />
+                    <Setter Property="BorderBrush" Value="#CC756B" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding State}" Value="Limited">
+                    <Setter Property="Background" Value="#3D301B" />
+                    <Setter Property="BorderBrush" Value="#CF9F46" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding State}" Value="Ready">
+                    <Setter Property="Background" Value="#163A35" />
+                    <Setter Property="BorderBrush" Value="#53B6A1" />
+                </DataTrigger>
+                <DataTrigger Binding="{Binding State}" Value="Recorded">
+                    <Setter Property="Background" Value="#1D304B" />
+                    <Setter Property="BorderBrush" Value="#779CCE" />
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="RaidHeader" TargetType="TextBlock">
+            <Setter Property="HorizontalAlignment" Value="Center" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="#C6DBE9" />
+            <Setter Property="Margin" Value="0,6" />
+        </Style>
+        <Style x:Key="RaidDungeonHeader" TargetType="ToggleButton">
+            <Setter Property="Foreground" Value="#EDF6FF" />
+            <Setter Property="Background" Value="#24445B" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="HeaderBorder" Background="{TemplateBinding Background}"
+                                BorderBrush="#4B6D87" BorderThickness="1" CornerRadius="4" Padding="9,5">
+                            <DockPanel>
+                                <Path x:Name="Chevron" DockPanel.Dock="Left" Data="M 0,0 L 4,4 L 0,8"
+                                      Stroke="#C6DBE9" StrokeThickness="1.5" StrokeLineJoin="Round"
+                                      VerticalAlignment="Center" Margin="2,0,10,0" />
+                                <ContentPresenter VerticalAlignment="Center" />
+                            </DockPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Chevron" Property="Data" Value="M 0,0 L 4,4 L 8,0" />
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="HeaderBorder" Property="Background" Value="#315873" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="HeaderBorder" Property="BorderBrush" Value="#A0E9D1" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="RaidDungeon" TargetType="Expander">
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Expander">
+                        <StackPanel>
+                            <ToggleButton x:Name="HeaderSite" Style="{StaticResource RaidDungeonHeader}"
+                                          IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}"
+                                          AutomationProperties.Name="{Binding Title}"
+                                          ToolTip="Click to show or hide bosses. The middle label is the last zone logged before entering this dungeon."
+                                          Margin="0,1,3,3">
+                                <ContentPresenter ContentSource="Header" />
+                            </ToggleButton>
+                            <ContentPresenter x:Name="BossRows" Visibility="Collapsed" />
+                        </StackPanel>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsExpanded" Value="True">
+                                <Setter TargetName="BossRows" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </UserControl.Resources>
+    <Border Background="#D5091A2C" BorderBrush="#42677F" BorderThickness="1" CornerRadius="14" Padding="14">
+        <DockPanel>
+            <StackPanel DockPanel.Dock="Top">
+                <DockPanel>
+                    <Button x:Name="ToggleAllButton" DockPanel.Dock="Right" Content="{Binding ToggleAllLabel}"
+                            Click="ToggleAll_Click" MinWidth="100" Padding="10,4" Margin="8,0,0,0"
+                            Background="#24445B" BorderBrush="#4B6D87" Foreground="#EDF6FF" />
+                    <TextBlock Text="RAID TRACKER" FontSize="17" FontWeight="SemiBold" Foreground="#EDF6FF"
+                               VerticalAlignment="Center" />
+                </DockPanel>
+                <TextBlock Text="{Binding Summary}" Foreground="#A0E9D1" TextWrapping="Wrap" Margin="0,4,0,3" />
+                <TextBlock Foreground="#BDCEDB" TextWrapping="Wrap" Margin="0,0,0,8"
+                           Text="Red: estimated loot lockout · Gold: replay loot only · Green: weekly reset passed · Blue: clear recorded without a verified timer. Solo and Group share loot timers. Check the in-game Expedition window for exact eligibility." />
+            </StackPanel>
+            <Grid DockPanel.Dock="Top" Margin="0,0,18,3">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="220" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Text="BOSS / ENCOUNTER" Foreground="#C6DBE9" FontWeight="SemiBold" VerticalAlignment="Center" />
+                <UniformGrid Grid.Column="1" Rows="1">
+                    <TextBlock Text="D0" Style="{StaticResource RaidHeader}" />
+                    <TextBlock Text="D1 · Awakened" Style="{StaticResource RaidHeader}" />
+                    <TextBlock Text="D2 · Adaptive" Style="{StaticResource RaidHeader}" />
+                    <TextBlock Text="D3 · Fused" Style="{StaticResource RaidHeader}" />
+                    <TextBlock Text="D4 · Refined" Style="{StaticResource RaidHeader}" />
+                </UniformGrid>
+            </Grid>
+            <ScrollViewer VerticalScrollBarVisibility="Visible" HorizontalScrollBarVisibility="Disabled">
+                <ItemsControl ItemsSource="{Binding Groups}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Expander Style="{StaticResource RaidDungeon}" IsExpanded="{Binding IsExpanded, Mode=TwoWay}"
+                                      AutomationProperties.Name="{Binding Title}" Margin="0,0,0,8">
+                                <Expander.Header>
+                                    <TextBlock Text="{Binding Title}" FontWeight="SemiBold" FontSize="13"
+                                               Foreground="#EDF6FF" TextWrapping="Wrap" />
+                                </Expander.Header>
+                                <ItemsControl ItemsSource="{Binding Bosses}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="220" />
+                                                    <ColumnDefinition Width="*" />
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel VerticalAlignment="Center" Margin="8,4,4,4">
+                                                    <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="#EDF6FF" />
+                                                    <TextBlock Text="{Binding Extra}" Foreground="#ACC4D7" FontSize="10" />
+                                                </StackPanel>
+                                                <ItemsControl Grid.Column="1" ItemsSource="{Binding Difficulties}">
+                                                    <ItemsControl.ItemsPanel>
+                                                        <ItemsPanelTemplate><UniformGrid Rows="1" Columns="5" /></ItemsPanelTemplate>
+                                                    </ItemsControl.ItemsPanel>
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Border Style="{StaticResource RaidCell}">
+                                                                <StackPanel>
+                                                                    <TextBlock Text="{Binding Status}" FontSize="11" FontWeight="SemiBold"
+                                                                               TextWrapping="Wrap" Foreground="#EDF6FF" />
+                                                                    <TextBlock Text="{Binding Detail}" Foreground="#DBE8F0" FontSize="10" TextWrapping="Wrap" />
+                                                                </StackPanel>
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </Expander>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+            </ScrollViewer>
+        </DockPanel>
+    </Border>
+</UserControl>

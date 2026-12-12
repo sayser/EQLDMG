@@ -13,6 +13,9 @@ public sealed class VoiceSettings
     public string NaturalVoiceId { get; set; } = "af_heart";
     public bool BossDefeatSoundEnabled { get; set; }
     public string BossDefeatSoundPath { get; set; } = EventSoundService.DefaultSoundFileName;
+    public bool PotentialTrackingEnabled { get; set; }
+    public VoiceEngineKind? PotentialVoiceEngine { get; set; }
+    public string PotentialVoiceId { get; set; } = string.Empty;
 }
 
 public sealed record VoiceOption(string Id, string Label)

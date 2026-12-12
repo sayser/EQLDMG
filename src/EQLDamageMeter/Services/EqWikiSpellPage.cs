@@ -19,11 +19,13 @@ public enum SpellUpgradeFamily
 }
 
 /// <summary>
-/// Parses eqlwiki Spellpage / Spellpagesmart templates and previews +0…+10 spell upgrades
-/// using the per-tier bonuses documented on Spell Upgrade System.
+/// Previews wiki spell ranks using the Spell Upgrade System rates and Kunark's
+/// rank XI rules (December 8, 2026 patch notes).
 /// </summary>
 public static partial class EqWikiSpellPage
 {
+    private const int LastCostReductionTier = 10;
+
     public sealed record SpellInfo(
         string Name,
         string Description,
@@ -38,7 +40,10 @@ public static partial class EqWikiSpellPage
         string TargetType,
         string SpellType,
         string Resist,
-        SpellUpgradeFamily Family);
+        SpellUpgradeFamily Family)
+    {
+        public int? Endurance { get; init; }
+    }
 
     public static bool TryParse(string wikitext, out SpellInfo? spell)
     {
@@ -73,21 +78,25 @@ public static partial class EqWikiSpellPage
             CleanWiki(fields.GetValueOrDefault("target_type") ?? string.Empty),
             spellType,
             CleanWiki(fields.GetValueOrDefault("resist") ?? string.Empty),
-            family);
+            family)
+        {
+            Endurance = TryInt(fields.GetValueOrDefault("endurance") ?? fields.GetValueOrDefault("endurance_cost"))
+        };
         return true;
     }
 
     public static string Format(SpellInfo spell, int tier)
     {
-        tier = Math.Clamp(tier, 0, 10);
+        tier = Math.Clamp(tier, 0, EqWikiItemUpgrade.MaxTier);
+        var costTier = Math.Min(tier, LastCostReductionTier);
         var rates = RatesFor(spell.Family);
         var lines = new List<string>
         {
-            $"{spell.Name}  (Spell)",
+            tier == 0 ? $"{spell.Name}  (Spell)" : $"{spell.Name}  (Spell, +{tier})",
             FamilyLabel(spell.Family)
         };
         if (spell.Classes.Length > 0)
-            lines.Add($"Classes: {spell.Classes}");
+            lines.Add($"Classes: {ScaleClassLevels(spell.Classes, tier)}");
         if (spell.Description.Length > 0)
         {
             lines.Add(string.Empty);
@@ -98,7 +107,9 @@ public static partial class EqWikiSpellPage
         if (spell.Skill.Length > 0)
             lines.Add($"Skill: {spell.Skill}");
         if (spell.Mana is { } mana)
-            lines.Add($"Mana: {ScaleReduce(mana, rates.ManaPct, tier, floor: 1)}");
+            lines.Add($"Mana: {ScaleReduce(mana, rates.ManaPct, costTier, floor: 1)}");
+        if (spell.Endurance is { } endurance)
+            lines.Add($"Endurance: {ScaleReduce(endurance, rates.ManaPct, costTier, floor: 1)}");
         if (spell.Range.Length > 0)
             lines.Add($"Range: {spell.Range}");
         if (spell.CastingTime is { } cast)
@@ -134,17 +145,29 @@ public static partial class EqWikiSpellPage
         return string.Join(Environment.NewLine, lines);
     }
 
-    public static string BonusSummary(int tier, SpellUpgradeFamily family)
+    public static string BonusSummary(int tier, SpellInfo spell)
     {
-        tier = Math.Clamp(tier, 0, 10);
+        tier = Math.Clamp(tier, 0, EqWikiItemUpgrade.MaxTier);
+        var duration = ScaledDurationSeconds(spell.DurationRaw, RatesFor(spell.Family).DurationPct, tier);
+        return BonusSummary(tier, spell.Family, duration is not null);
+    }
+
+    public static string BonusSummary(int tier, SpellUpgradeFamily family) =>
+        BonusSummary(tier, family, hasScalableDuration: true);
+
+    private static string BonusSummary(int tier, SpellUpgradeFamily family, bool hasScalableDuration)
+    {
+        tier = Math.Clamp(tier, 0, EqWikiItemUpgrade.MaxTier);
         if (tier == 0) return "Base wiki spell (no upgrade).";
         var rates = RatesFor(family);
         var parts = new List<string> { $"+{tier}" };
         if (rates.CastPct > 0)
             parts.Add($"cast −{Pct(rates.CastPct * tier)}");
-        if (rates.ManaPct > 0)
-            parts.Add($"mana −{Pct(rates.ManaPct * tier)}");
-        if (rates.DurationPct > 0)
+        if (tier > LastCostReductionTier)
+            parts.Add("same mana/endurance costs as +10");
+        else if (rates.ManaPct > 0)
+            parts.Add($"cost −{Pct(rates.ManaPct * tier)}");
+        if (rates.DurationPct > 0 && hasScalableDuration)
             parts.Add($"duration +{Pct(rates.DurationPct * tier)}");
         if (rates.DamagePct > 0)
             parts.Add($"dmg/heal +{Pct(rates.DamagePct * tier)}");
@@ -154,7 +177,9 @@ public static partial class EqWikiSpellPage
             parts.Add($"+{tier} pet level");
         if (family == SpellUpgradeFamily.Summon)
             parts.Add($"summoned item +{tier}");
-        return string.Join("; ", parts) + ". From Spell Upgrade System (preview).";
+        if (tier >= 2)
+            parts.Add($"required level −{tier / 2}");
+        return string.Join("; ", parts) + ". Estimated from wiki spell data.";
     }
 
     internal static SpellUpgradeFamily Classify(string name, string spellType, string duration,
@@ -196,17 +221,17 @@ public static partial class EqWikiSpellPage
 
     private static bool LooksLikeCrowdControl(string blob) =>
         Regex.IsMatch(blob,
-            @"\b(mesmeriz|mez\b|charm|stun|root|fear|pacify|lull|calm|blind|silence)\b",
+            @"\b(mesmeri[sz]\w*|mez|charm|stun|root|fear|pacify|lull|calm|blind|silence)\b",
             RegexOptions.IgnoreCase);
 
     private static bool LooksLikeHeal(string blob) =>
         blob.Contains("heal", StringComparison.OrdinalIgnoreCase) ||
         blob.Contains("restores", StringComparison.OrdinalIgnoreCase) ||
-        Regex.IsMatch(blob, @"increase (?:current )?hit points", RegexOptions.IgnoreCase);
+        Regex.IsMatch(blob, @"increase (?:current )?hit\s*points", RegexOptions.IgnoreCase);
 
     private static bool LooksLikeDamage(string blob) =>
         blob.Contains("damage", StringComparison.OrdinalIgnoreCase) ||
-        Regex.IsMatch(blob, @"decrease (?:current )?hit points", RegexOptions.IgnoreCase);
+        Regex.IsMatch(blob, @"decrease (?:current )?hit\s*points", RegexOptions.IgnoreCase);
 
     private readonly record struct UpgradeRates(
         double CastPct, double ManaPct, double RecastPct, double DurationPct, double DamagePct, int ResistPerTier);
@@ -306,32 +331,44 @@ public static partial class EqWikiSpellPage
         return string.Join(", ", parts);
     }
 
+    private static string ScaleClassLevels(string classes, int tier) =>
+        tier < 2 ? classes : ClassLevelRegex().Replace(classes, match =>
+        {
+            var level = int.Parse(match.Value, CultureInfo.InvariantCulture);
+            return $"{Math.Max(1, level - tier / 2)} (base {level})";
+        });
+
     private static string ScaleSlot(string slot, UpgradeRates rates, int tier, SpellUpgradeFamily family)
     {
-        if (tier == 0 || rates.DamagePct <= 0)
+        if (tier == 0 || rates.DamagePct <= 0 || !EffectAmountLabelRegex().IsMatch(slot))
             return slot;
         if (family is not (SpellUpgradeFamily.DirectDamage or SpellUpgradeFamily.DotHot
             or SpellUpgradeFamily.Heal))
             return slot;
 
-        return SlotAmountRegex().Replace(slot, match =>
+        string ScaleAmount(string amount)
         {
-            if (!TryParseNumber(match.Groups[1].Value, out var value))
-                return match.Value;
+            if (!TryParseNumber(amount, out var value))
+                return amount;
             var scaled = Math.Max(1, Math.Floor(value * (1.0 + rates.DamagePct * tier)));
             return scaled.ToString("0", CultureInfo.InvariantCulture);
-        });
+        }
+
+        return SlotAmountRegex().Replace(slot, match =>
+            ScaleAmount(match.Groups["first"].Value) +
+            (match.Groups["last"].Success
+                ? match.Groups["range"].Value + ScaleAmount(match.Groups["last"].Value)
+                : ""));
     }
 
-    private static string ScaleDuration(string raw, double pct, int tier)
+    private static string ScaleDuration(string raw, double pct, int tier) =>
+        ScaledDurationSeconds(raw, pct, tier) is { } scaled ? FormatDuration(scaled, raw) : raw;
+
+    private static int? ScaledDurationSeconds(string raw, double pct, int tier)
     {
-        if (string.IsNullOrWhiteSpace(raw)) return raw;
-        if (raw.Contains("instant", StringComparison.OrdinalIgnoreCase) || pct <= 0 || tier == 0)
-            return raw;
-        if (!TryParseDurationSeconds(raw, out var seconds) || seconds <= 0)
-            return raw;
+        if (pct <= 0 || tier == 0 || !TryParseDurationSeconds(raw, out var seconds)) return null;
         var scaled = Math.Max(6, Math.Round(seconds * (1.0 + pct * tier)));
-        return FormatDuration(scaled, raw);
+        return scaled <= int.MaxValue ? (int)scaled : null;
     }
 
     internal static bool TryParseDurationSeconds(string raw, out double seconds)
@@ -341,30 +378,32 @@ public static partial class EqWikiSpellPage
         if (text.Length == 0 || text.Contains("instant", StringComparison.OrdinalIgnoreCase))
             return false;
 
-        var hours = 0.0;
-        var minutes = 0.0;
-        var hourMatch = Regex.Match(text, @"(\d+(?:\.\d+)?)\s*hour", RegexOptions.IgnoreCase);
-        if (hourMatch.Success)
-            hours = double.Parse(hourMatch.Groups[1].Value, CultureInfo.InvariantCulture);
-        var minMatch = Regex.Match(text, @"(\d+(?:\.\d+)?)\s*min", RegexOptions.IgnoreCase);
-        if (minMatch.Success)
-            minutes = double.Parse(minMatch.Groups[1].Value, CultureInfo.InvariantCulture);
-        if (hours > 0 || minutes > 0)
-        {
-            seconds = hours * 3600 + minutes * 60;
-            return seconds > 0;
-        }
+        var clock = ClockDurationRegex().Match(text);
+        var units = clock.Success ? clock : UnitDurationRegex().Match(text);
+        if (!units.Success ||
+            !TryDurationPart(units.Groups["hours"], out var hours) ||
+            !TryDurationPart(units.Groups["minutes"], out var minutes) ||
+            !TryDurationPart(units.Groups["seconds"], out var secs) ||
+            !TryDurationPart(units.Groups["ticks"], out var ticks))
+            return false;
 
-        var secMatch = Regex.Match(text, @"(\d+(?:\.\d+)?)\s*(?:sec|s)\b", RegexOptions.IgnoreCase);
-        if (!secMatch.Success) return false;
-        seconds = double.Parse(secMatch.Groups[1].Value, CultureInfo.InvariantCulture);
-        return seconds > 0;
+        var total = hours * 3600 + minutes * 60 + secs + ticks * 6;
+        if (total <= 0 || total > int.MaxValue) return false;
+        seconds = total;
+        return true;
     }
 
-    private static string FormatDuration(double seconds, string original)
+    private static bool TryDurationPart(Group part, out double value)
     {
-        var total = Math.Max(1, (int)Math.Round(seconds));
-        if (Regex.IsMatch(original, @"hour", RegexOptions.IgnoreCase))
+        value = 0;
+        return !part.Success ||
+            double.TryParse(part.ValueSpan, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out value)
+                && double.IsFinite(value);
+    }
+
+    private static string FormatDuration(int total, string original)
+    {
+        if (total % 60 == 0 && Regex.IsMatch(original, @"hour", RegexOptions.IgnoreCase))
         {
             var hours = total / 3600;
             var minutes = total % 3600 / 60;
@@ -374,8 +413,8 @@ public static partial class EqWikiSpellPage
                 return $"{hours} hour(s)";
         }
 
-        if (Regex.IsMatch(original, @"min", RegexOptions.IgnoreCase))
-            return $"{Math.Max(1, (int)Math.Round(total / 60.0))} min";
+        if (total % 60 == 0 && Regex.IsMatch(original, @"min", RegexOptions.IgnoreCase))
+            return $"{total / 60} min";
         return $"{total} sec";
     }
 
@@ -391,13 +430,13 @@ public static partial class EqWikiSpellPage
 
     private static double ScaleReduce(double value, double pct, int tier, double floor)
     {
-        if (pct <= 0 || tier == 0) return value;
+        if (pct <= 0 || tier == 0 || value <= 0) return value;
         return Math.Max(floor, Math.Round(value * (1.0 - pct * tier), 2));
     }
 
     private static int ScaleReduce(int value, double pct, int tier, int floor)
     {
-        if (pct <= 0 || tier == 0) return value;
+        if (pct <= 0 || tier == 0 || value <= 0) return value;
         return Math.Max(floor, (int)Math.Floor(value * (1.0 - pct * tier)));
     }
 
@@ -453,11 +492,27 @@ public static partial class EqWikiSpellPage
     [GeneratedRegex(@"^\s*\|\s*([A-Za-z][A-Za-z0-9_]*)\s*=\s*(.*)$")]
     private static partial Regex FieldStartRegex();
 
-    [GeneratedRegex(@"\{\{\s*SpellSlotRow\s*\|\s*(\d+)\s*\|\s*([^}]+)\}\}", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\{\{\s*SpellSlotRow(?:Smart)?\s*\|\s*(\d+)\s*\|\s*((?:\[\[[^\]]+\]\]|[^|}])+)(?=\||\}\})", RegexOptions.IgnoreCase)]
     private static partial Regex SlotRowRegex();
 
     [GeneratedRegex(@"\[\[([^\]|#]+)(?:\|[^\]]+)?\]\]\s*-\s*Level\s*(\d+)", RegexOptions.IgnoreCase)]
     private static partial Regex ClassRowRegex();
+
+    [GeneratedRegex(@"\b\d+(?=,|$)")]
+    private static partial Regex ClassLevelRegex();
+
+    [GeneratedRegex(@"\A(?:(?<hours>[0-9]+):(?=[0-5][0-9]:))?(?<minutes>[0-9]+):(?<seconds>[0-5][0-9])\z")]
+    private static partial Regex ClockDurationRegex();
+
+    private const string DurationNumber = @"[0-9]+(?:\.[0-9]+)?";
+    private const string DurationSeparator = @"\s*(?:(?:,|\band\b)\s*(?=[0-9]))?";
+    [GeneratedRegex(
+        @"\A(?:(?:(?<hours>" + DurationNumber + @")\s*(?:hours?|hour\(s\)|hrs?|h)" + DurationSeparator + @")?" +
+        @"(?:(?<minutes>" + DurationNumber + @")\s*(?:minutes?|mins?|m)" + DurationSeparator + @")?" +
+        @"(?:(?<seconds>" + DurationNumber + @")\s*(?:seconds?|secs?|s))?" +
+        @"(?:\s*\(" + DurationNumber + @"\s*ticks?\))?|(?<ticks>" + DurationNumber + @")\s*ticks?)\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UnitDurationRegex();
 
     [GeneratedRegex(@"\[\[([^\]|#]+)(?:\|[^\]]+)?\]\]")]
     private static partial Regex WikiLinkRegex();
@@ -465,7 +520,10 @@ public static partial class EqWikiSpellPage
     [GeneratedRegex(@"<[^>]+>")]
     private static partial Regex HtmlTagRegex();
 
-    [GeneratedRegex(@"(?<=(?:by|Up To|up to)\s)(\d{1,3}(?:,\d{3})*|\d+)(?=\b)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"\b(?:hit\s*points?|health|damage|heal(?:s|ing)?)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex EffectAmountLabelRegex();
+
+    [GeneratedRegex(@"(?<=(?:by|up to)\s)(?<first>\d{1,3}(?:,\d{3})+|\d+)\b(?:(?<range>(?:\s*\(L\d+\))?\s+to\s+)(?<last>\d{1,3}(?:,\d{3})+|\d+)\b)?", RegexOptions.IgnoreCase)]
     private static partial Regex SlotAmountRegex();
 
     [GeneratedRegex(@"\((-?\d+)\)")]

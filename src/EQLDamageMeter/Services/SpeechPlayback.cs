@@ -6,10 +6,17 @@ public static class SpeechPlayback
 
     public static bool Speak(string text, int volumePercent)
     {
+        var settings = Settings;
+        return Speak(text, volumePercent, settings.Engine,
+            settings.Engine == VoiceEngineKind.Natural ? settings.NaturalVoiceId : settings.WindowsVoiceId);
+    }
+
+    public static bool Speak(string text, int volumePercent, VoiceEngineKind engine, string voiceId)
+    {
         if (string.IsNullOrWhiteSpace(text) || volumePercent <= 0) return false;
-        if (Settings.Engine == VoiceEngineKind.Natural && NaturalTts.IsDownloaded)
-            return NaturalTts.Speak(text, Settings.NaturalVoiceId, volumePercent);
-        return WindowsTts.Speak(text, Settings.WindowsVoiceId, volumePercent);
+        if (engine == VoiceEngineKind.Natural && NaturalTts.IsDownloaded)
+            return NaturalTts.Speak(text, voiceId, volumePercent);
+        return WindowsTts.Speak(text, engine == VoiceEngineKind.Windows ? voiceId : "", volumePercent);
     }
 
     public static bool Preview()

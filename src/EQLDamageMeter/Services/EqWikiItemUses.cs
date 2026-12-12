@@ -13,7 +13,12 @@ public static partial class EqWikiItemUses
 {
     private static readonly HttpClient Http = CreateClient();
 
-    public sealed record ItemUseInfo(IReadOnlyList<string> Quests, IReadOnlyList<string> Recipes, string Summary);
+    public sealed record ItemUseInfo(IReadOnlyList<string> Quests, IReadOnlyList<string> Recipes, string Summary)
+    {
+        // Only item-page assertions are strong enough to become quest flags. A
+        // backlink can mention an item in passing or link it as a reward.
+        public IReadOnlyList<string>? ConfirmedQuestTitles { get; init; }
+    }
 
     public static async Task<(ItemUseInfo Info, string? Error)> FetchUsesAsync(string itemName,
         CancellationToken cancellationToken = default)
@@ -27,29 +32,28 @@ public static partial class EqWikiItemUses
             var page = itemName.Trim();
             var wikitext = await FetchWikitextAsync(page, cancellationToken);
             var quests = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var confirmed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var recipes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var quest in localQuests)
                 quests.Add(quest);
 
             if (!string.IsNullOrWhiteSpace(wikitext))
             {
-                foreach (Match match in QuestFieldRegex().Matches(wikitext))
-                {
-                    var value = CleanWikiValue(match.Groups[1].Value);
-                    if (value.Length > 0) quests.Add(value);
-                }
+                confirmed.UnionWith(ParseExplicitQuestLinks(wikitext));
 
                 var related = RelatedQuestsRegex().Match(wikitext);
                 var linkSource = related.Success ? related.Groups[1].Value : wikitext;
                 foreach (Match match in WikiLinkRegex().Matches(linkSource))
                 {
                     var link = match.Groups[1].Value.Trim();
-                    if (related.Success ||
-                        link.Contains("quest", StringComparison.OrdinalIgnoreCase) ||
-                        link.EndsWith(" Quest", StringComparison.OrdinalIgnoreCase))
+                    if (related.Success)
+                        confirmed.Add(link);
+                    else if (link.Contains("quest", StringComparison.OrdinalIgnoreCase))
                         quests.Add(link);
                 }
 
+                confirmed.RemoveWhere(EqWikiQuestCatalog.IsExcludedTitle);
+                quests.UnionWith(confirmed);
                 foreach (Match match in RecipeRegex().Matches(wikitext))
                 {
                     var value = CleanWikiValue(match.Groups[1].Value);
@@ -59,6 +63,7 @@ public static partial class EqWikiItemUses
 
             foreach (var title in await FetchBacklinksAsync(page, cancellationToken))
             {
+                if (EqWikiQuestCatalog.IsExcludedTitle(title)) continue;
                 if (title.Contains("quest", StringComparison.OrdinalIgnoreCase) ||
                     title.EndsWith(" Quest", StringComparison.OrdinalIgnoreCase) ||
                     title.Contains("Epic", StringComparison.OrdinalIgnoreCase))
@@ -83,7 +88,10 @@ public static partial class EqWikiItemUses
             if (recipeList.Length > 0)
                 parts.Add("Recipes: " + string.Join(", ", recipeList));
             var summary = parts.Count == 0 ? "No known quest/recipe uses on wiki." : string.Join(Environment.NewLine, parts);
-            return (new ItemUseInfo(questList, recipeList, summary), null);
+            return (new ItemUseInfo(questList, recipeList, summary)
+            {
+                ConfirmedQuestTitles = confirmed.Order(StringComparer.OrdinalIgnoreCase).ToArray()
+            }, null);
         }
         catch (HttpRequestException)
         {
@@ -141,6 +149,25 @@ public static partial class EqWikiItemUses
         return value;
     }
 
+    public static IEnumerable<string> ParseExplicitQuestLinks(string wikitext)
+    {
+        foreach (Match match in QuestFieldRegex().Matches(wikitext))
+        {
+            var raw = match.Groups[1].Value;
+            var links = WikiLinkRegex().Matches(raw);
+            if (links.Count > 0)
+            {
+                foreach (Match link in links)
+                    yield return link.Groups[1].Value.Trim().Replace('_', ' ');
+            }
+            else if (CleanWikiValue(raw).TrimStart('*', '#').Trim() is { Length: > 0 } value &&
+                     !value.Contains('\n') && !value.Contains("{{", StringComparison.Ordinal))
+            {
+                yield return value;
+            }
+        }
+    }
+
     private static HttpClient CreateClient()
     {
         var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
@@ -152,8 +179,8 @@ public static partial class EqWikiItemUses
         RegexOptions.IgnoreCase | RegexOptions.Singleline)]
     private static partial Regex RelatedQuestsRegex();
 
-    [GeneratedRegex(@"\|\s*(?:quest|quests|relatedquest|usedin|used_in|questname)\s*=\s*(.+)",
-        RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^[ \t]*\|[ \t]*(?:quests?|related[ _]?quests?|used[ _]?in|questname)[ \t]*=(.*?)(?=^[ \t]*(?:\|\s*[\w ]+=|\}\})|\z)",
+        RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.Singleline)]
     private static partial Regex QuestFieldRegex();
 
     [GeneratedRegex(@"\|\s*(?:recipe|recipes|crafted|tradeskill)\s*=\s*(.+)", RegexOptions.IgnoreCase)]

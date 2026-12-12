@@ -15,12 +15,19 @@ namespace EQLDamageMeter.Services;
 /// </summary>
 public static partial class EqWikiItemUpgrade
 {
+    public const int MaxTier = 11;
+
+    public static bool IsEquipment(string stats) => EquipmentSlotRegex().IsMatch(stats);
+
     public static string ApplyTier(string baseStats, int tier)
     {
         if (string.IsNullOrWhiteSpace(baseStats))
             return string.Empty;
 
-        tier = Math.Clamp(tier, 0, 10);
+        if (!IsEquipment(baseStats))
+            return baseStats;
+
+        tier = Math.Clamp(tier, 0, MaxTier);
         var text = baseStats;
         if (tier > 0)
         {
@@ -125,14 +132,14 @@ public static partial class EqWikiItemUpgrade
     /// <summary>Matches eqlegendstools scaledWeaponTooltipStatValue / DMG scaling.</summary>
     internal static double ScaleStat(double value, int tier, bool isWeaponDamage)
     {
-        tier = Math.Clamp(tier, 0, 10);
+        tier = Math.Clamp(tier, 0, MaxTier);
         if (tier == 0) return value;
 
         if (value < 0)
             return Math.Min(0, value + tier);
 
         if (isWeaponDamage || Math.Abs(value) >= 10)
-            return Math.Floor(value * (1.0 + tier * 0.10));
+            return Math.Floor(value * (100 + 10 * tier) / 100);
 
         // Small stats (|base| &lt; 10): +1 per tier (covers wiki "min +1 at tier start").
         return value + tier;
@@ -141,7 +148,7 @@ public static partial class EqWikiItemUpgrade
     /// <summary>Compound −10% per tier, floored to one decimal each step (matches Sunderfury +4 = 4.8).</summary>
     internal static double ReduceWeight(double baseWeight, int tier)
     {
-        tier = Math.Clamp(tier, 0, 10);
+        tier = Math.Clamp(tier, 0, MaxTier);
         var current = baseWeight;
         for (var i = 0; i < tier; i++)
         {
@@ -153,11 +160,16 @@ public static partial class EqWikiItemUpgrade
     }
 
     private static bool IsNonScaling(string key) =>
+        IsHeroic(key) ||
         IsDelay(key) ||
         key.Equals("Size", StringComparison.OrdinalIgnoreCase) ||
         key.Equals("Skill", StringComparison.OrdinalIgnoreCase) ||
         key.Equals("Range", StringComparison.OrdinalIgnoreCase) ||
         key.Contains("Level", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsHeroic(string key) =>
+        key.StartsWith("Heroic", StringComparison.OrdinalIgnoreCase) ||
+        key.Length == 4 && (key[0] is 'H' or 'h');
 
     private static bool IsDelay(string key) =>
         key.Equals("Delay", StringComparison.OrdinalIgnoreCase) ||
@@ -219,6 +231,7 @@ public static partial class EqWikiItemUpgrade
 
     private static string NormalizeStatKey(string key)
     {
+        if (IsHeroic(key)) return "H" + key[^3..].ToUpperInvariant();
         if (key.Equals("Damage", StringComparison.OrdinalIgnoreCase) ||
             key.Equals("Base Dmg", StringComparison.OrdinalIgnoreCase))
             return "DMG";
@@ -232,18 +245,49 @@ public static partial class EqWikiItemUpgrade
         return key.ToUpperInvariant();
     }
 
-    public static string TierLabel(int tier) => $"+{Math.Clamp(tier, 0, 10)}";
+    public static string TierLabel(int tier) => $"+{Math.Clamp(tier, 0, MaxTier)}";
 
     public static string BonusSummary(int tier)
     {
-        tier = Math.Clamp(tier, 0, 10);
+        tier = Math.Clamp(tier, 0, MaxTier);
         if (tier == 0) return "Base wiki stats (no upgrade).";
+        if (tier == MaxTier)
+            return "+11 preview: estimated regular stats. Amplification heroic bonuses are separate and are only shown when known.";
         var pct = tier * 10;
         return $"+{tier}: ~+{pct}% on larger stats/DMG, +{tier} on small stats, regen & haste; weight −10%/tier (compound). Matched to in-game scaling.";
     }
 
+    public static bool TryFormatHeroicBonuses(string input, out string bonuses)
+    {
+        bonuses = "";
+        var stats = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var text = input.Trim();
+        var end = 0;
+        foreach (Match match in HeroicInputRegex().Matches(text))
+        {
+            if (match.Index != end ||
+                !int.TryParse(match.Groups["value"].Value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var value) ||
+                !stats.TryAdd(match.Groups["stat"].Value.ToUpperInvariant(), value))
+                return false;
+            end = match.Index + match.Length;
+        }
+
+        if (stats.Count == 0 || end != text.Length) return false;
+        bonuses = string.Join("  ·  ", stats.Select(stat =>
+            $"h{stat.Key} {stat.Value.ToString("+0;-0;0", CultureInfo.InvariantCulture)}"));
+        return true;
+    }
+
+    [GeneratedRegex(@"\G[\s,;]*(?:Heroic[ \t]+|H)?(?<stat>STR|STA|AGI|DEX|WIS|INT|CHA)(?:[ \t]*:[ \t]*|[ \t]+)(?<value>[+-]?[0-9]+)(?=[\s,;]|\z)[\s,;]*",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HeroicInputRegex();
+
+    [GeneratedRegex(@"^[ \t]*Slot[ \t]*:[ \t]*(?!NONE\b|N/A\b)\S",
+        RegexOptions.IgnoreCase | RegexOptions.Multiline | RegexOptions.CultureInvariant)]
+    private static partial Regex EquipmentSlotRegex();
+
     [GeneratedRegex(
-        @"(?<key>HP\s+Regen|Mana\s+Regen|Endurance\s+Regen|End\s+Regen|Spell\s+Shield|DoT\s+Shielding|Stun\s+Resist|Damage\s+Shield|Combat\s+Effects|Heal\s+Amount|Spell\s+Damage|Base\s+Dmg|Atk\s+Delay|SV\s+[A-Za-z]+|Accuracy|Avoidance|Shielding|Clairvoyance|AC|HP|MANA|ENDUR|END|ATK|Attack|STR|STA|AGI|DEX|WIS|INT|CHA|WT|Weight|DMG|Damage|Haste|Delay|SVP|SVM|SVC|SVF|SVD)\s*:\s*(?<sign>[+-]?)(?<num>\d+(?:\.\d+)?)(?<suffix>%?)",
+        @"\b(?<key>(?:Heroic\s+|H)(?:STR|STA|AGI|DEX|WIS|INT|CHA)|HP\s+Regen|Mana\s+Regen|Endurance\s+Regen|End\s+Regen|Spell\s+Shield|DoT\s+Shielding|Stun\s+Resist|Damage\s+Shield|Combat\s+Effects|Heal\s+Amount|Spell\s+Damage|Base\s+Dmg|Atk\s+Delay|SV\s+[A-Za-z]+|Accuracy|Avoidance|Shielding|Clairvoyance|AC|HP|MANA|ENDUR|END|ATK|Attack|STR|STA|AGI|DEX|WIS|INT|CHA|WT|Weight|DMG|Damage|Haste|Delay|SVP|SVM|SVC|SVF|SVD)\s*:\s*(?<sign>[+-]?)(?<num>\d+(?:\.\d+)?)(?<suffix>%?)",
         RegexOptions.IgnoreCase)]
     private static partial Regex StatTokenRegex();
 

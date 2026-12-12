@@ -63,7 +63,10 @@ public sealed record SpellDataEntry(
 
 public sealed class SpellDataCatalog
 {
-    private const int IconFieldIndex = 75;
+    // Zero-based SpellsNN.tga cell used by the EQL hotbar. The neighboring fields
+    // are not the hotbar icon (e.g. Spirit of the Puma has 100 ^ 2 ^ 211).
+    private const int IconFieldIndex = 76;
+    private const int NoIcon = -1;
     private const int CastTimeFieldIndex = 8;
     private const int DurationFormulaFieldIndex = 11;
     private const int DurationValueFieldIndex = 12;
@@ -321,18 +324,29 @@ public sealed class SpellDataCatalog
 
     public ImageSource? GetIcon(string? spellName)
     {
-        if (string.IsNullOrWhiteSpace(spellName)) return null;
-        if (TryFind(spellName, out var entry) && entry is not null)
-            return _icons?.GetIcon(entry.IconId);
-        if (TryResolveFamily(spellName, out entry) && entry is not null)
-            return _icons?.GetIcon(entry.IconId);
+        var atlas = _icons;
+        if (atlas is null || string.IsNullOrWhiteSpace(spellName)) return null;
+        if (TryFind(spellName, out var exact) && atlas.GetIcon(exact!.IconId) is { } exactIcon)
+            return exactIcon;
+
+        var family = SpellNameNormalizer.GetFamilyName(spellName);
+        if (TryFind(family, out var baseSpell) && baseSpell != exact &&
+            atlas.GetIcon(baseSpell!.IconId) is { } baseIcon)
+            return baseIcon;
+
+        foreach (var member in FindFamilyMembers(family))
+        {
+            if (member == exact || member == baseSpell) continue;
+            if (atlas.GetIcon(member.IconId) is { } icon) return icon;
+        }
         return null;
     }
 
     public ImageSource GetAbilityIcon(string? abilityName) =>
         GetIcon(abilityName) ?? SpellIconAtlas.GenericIcon;
 
-    public ImageSource? GetIcon(SpellDataEntry entry) => _icons?.GetIcon(entry.IconId);
+    public ImageSource? GetIcon(SpellDataEntry entry) =>
+        _icons?.GetIcon(entry.IconId) ?? GetIcon(entry.Name);
 
     public void SetIconStyle(SpellIconStyle style) =>
         _icons = SpellIconAtlas.TryCreate(SourceDirectory, style);
@@ -435,9 +449,9 @@ public sealed class SpellDataCatalog
     private static SpellDataEntry AggregateFamily(string familyName, int preferredIconId,
         IReadOnlyList<SpellDataEntry> members, string? preferredMemberName = null)
     {
-        var iconId = preferredIconId > 0
+        var iconId = preferredIconId >= 0
             ? preferredIconId
-            : members.Select(member => member.IconId).FirstOrDefault(id => id > 0);
+            : members.Select(member => member.IconId).FirstOrDefault(id => id >= 0, NoIcon);
         var self = members.SelectMany(member => member.SelfAppliedMessages)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(value => value, StringComparer.OrdinalIgnoreCase)
@@ -515,7 +529,7 @@ public sealed class SpellDataCatalog
                         new HashSet<string>(StringComparer.OrdinalIgnoreCase));
                 else
                 {
-                    if (aggregate.IconId <= 0 && record.IconId > 0)
+                    if (aggregate.IconId < 0 && record.IconId >= 0)
                         aggregate = aggregate with { IconId = record.IconId };
                     if (record.SkillId > 0 && aggregate.SkillId <= 0)
                         aggregate = aggregate with { SkillId = record.SkillId };
@@ -790,12 +804,13 @@ public sealed class SpellDataCatalog
         foreach (var line in File.ReadLines(path))
         {
             var fields = line.Split('^');
-            if (fields.Length <= IconFieldIndex) continue;
+            if (fields.Length < IconFieldIndex) continue;
             if (!int.TryParse(fields[0], NumberStyles.None, CultureInfo.InvariantCulture, out var id)) continue;
             var name = SpellNameNormalizer.NormalizeEqName(fields[1]);
             if (name.Length == 0) continue;
-            _ = int.TryParse(fields[IconFieldIndex], NumberStyles.Integer, CultureInfo.InvariantCulture,
-                out var iconId);
+            if (!int.TryParse(fields.ElementAtOrDefault(IconFieldIndex), NumberStyles.Integer,
+                    CultureInfo.InvariantCulture, out var iconId))
+                iconId = NoIcon;
             _ = int.TryParse(fields[CastTimeFieldIndex], NumberStyles.Integer, CultureInfo.InvariantCulture,
                 out var castMs);
             _ = int.TryParse(fields[DurationFormulaFieldIndex], NumberStyles.Integer,

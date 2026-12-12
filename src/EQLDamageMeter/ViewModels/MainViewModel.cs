@@ -15,9 +15,9 @@ namespace EQLDamageMeter.ViewModels;
 public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 {
     private enum BreakdownMode { Offense, Defense, Healing }
-    private sealed record QueuedParsedLine(int Generation, ParsedLogLine Parsed);
+    private sealed record QueuedParsedLine(int Generation, ParsedLogLine Parsed, bool BoundaryContextOnly);
     public const string DefaultLogFolder = @"C:\Users\Public\Daybreak Game Company\Installed Games\EverQuest Legends\Logs";
-    private const int HistoryLimit = 25;
+    public const int HistoryLimit = 100;
     private const int MaxFightLogLines = 8_000;
     private const int ParsedLineBatchSize = 64;
     private const int MinFullDisplayRefreshMs = 250;
@@ -44,6 +44,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private DateTime? _lastLogTimestamp;
     private DateTime? _lastLogWallClock;
     private SpellDataCatalog? _spellDataCatalog;
+    private RecastTable _recastTable = RecastTable.Empty;
+    private readonly RecastTracker _recast = new();
+    private FightTargetOption _selectedFightTarget = FightTargetOption.WholePull;
+    private bool _updatingFightTargets;
+    private IReadOnlyList<double> _fightTimeline = [];
+    private string _recentAverageDpsText = "Avg of last 10: —";
+    private DateTimeOffset _lastRaidClock = DateTimeOffset.MinValue;
+    private readonly PotentialDropAlerts _potentialDropAlerts = new();
     private LogFileMonitor? _monitor;
     private LogLineParser? _parser;
     private GroupStateTracker? _group;
@@ -55,6 +63,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private string _serverName = "—";
     private string _modeText = "SOLO";
     private string _encounterTime = "0:00";
+    private string _dpsOverlayFightState = "READY";
+    private string _dpsOverlayFightTitle = "Waiting for combat";
     private long _maxDamage = 1;
     private string? _activeLogPath;
     private BreakdownMode _breakdownMode;
@@ -65,13 +75,17 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private DateTime _lastOverlayRefreshUtc = DateTime.MinValue;
     private DateTime _lastSessionUiRefreshUtc = DateTime.MinValue;
     private long _cachedLiveCardDamage;
-    private double _cachedLiveCardDps;
+    private long _liveCardDataVersion = -1;
     private EncounterHistoryViewModel? _renderedHistory;
     private readonly Dictionary<string, ImageSource> _abilityIconCache = new(StringComparer.OrdinalIgnoreCase);
     private Dictionary<Guid, BuffRuleViewModel>? _buffRuleById;
-    private long _cachedCombineDataVersion = -1;
-    private bool _cachedCombinePetDamage;
-    private CombatantAggregate[]? _cachedCombinedAggregates;
+    private long _cachedFightDataVersion = -1;
+    private EncounterSnapshot? _cachedFightSnapshot;
+    private FightTargetOption? _cachedFightTarget;
+    private CombatantAggregate[] _displayedFightAggregates = [];
+    private double _displayedFightSeconds;
+    private bool _displayedFightWarmingUp;
+    private int _displayedFightTimelineLength;
     private DateTime _lastBuffRuleUiRefreshUtc = DateTime.MinValue;
     private const int SpellRuleUiRefreshIntervalMs = 1_000;
     private readonly List<FightLogEntry> _liveFightLog = [];
@@ -141,8 +155,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public SessionHistoryViewModel SessionHistory { get; } = new();
     public QuestTrackerViewModel QuestTracker { get; } = new();
     public SkyTrackerViewModel SkyTracker { get; } = new();
+    public RaidTrackerViewModel RaidTracker { get; } = new();
+    public ObservableCollection<FightTargetOption> FightTargets { get; } = [FightTargetOption.WholePull];
+    public ObservableCollection<RecastBarViewModel> RecastBars { get; } = [];
     public ItemsViewModel Items { get; } = new();
-    public BisGearViewModel Bis { get; } = new();
     public ICollectionView BuffRulesView { get; }
     public IReadOnlyList<BuffAlertMode> BuffAlertModes { get; } = BuffAlertModeOptions.ExclusiveChoices;
     public IReadOnlyList<BuffSoundKind> BuffSoundChoices { get; } = Enum.GetValues<BuffSoundKind>();
@@ -290,6 +306,59 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public string ServerName { get => _serverName; private set => SetProperty(ref _serverName, value); }
     public string ModeText { get => _modeText; private set => SetProperty(ref _modeText, value); }
     public string EncounterTime { get => _encounterTime; private set => SetProperty(ref _encounterTime, value); }
+    public string DpsOverlayFightState
+    {
+        get => _dpsOverlayFightState;
+        private set => SetProperty(ref _dpsOverlayFightState, value);
+    }
+    public string DpsOverlayFightTitle
+    {
+        get => _dpsOverlayFightTitle;
+        private set => SetProperty(ref _dpsOverlayFightTitle, value);
+    }
+
+    public string RecentAverageDpsText
+    {
+        get => _recentAverageDpsText;
+        private set => SetProperty(ref _recentAverageDpsText, value);
+    }
+
+    public IReadOnlyList<double> FightTimeline
+    {
+        get => _fightTimeline;
+        private set => SetProperty(ref _fightTimeline, value);
+    }
+
+    public FightTargetOption SelectedFightTarget
+    {
+        get => _selectedFightTarget;
+        set
+        {
+            if (_updatingFightTargets || value is null || value == _selectedFightTarget) return;
+            ApplyFightTarget(value);
+            RefreshDisplay(force: true);
+        }
+    }
+
+    public bool IsWholePull => SelectedFightTarget.EnemyName is null;
+    public Visibility WholePullOnlyVisibility => IsWholePull ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility EnemyOnlyVisibility => IsWholePull ? Visibility.Collapsed : Visibility.Visible;
+    public string FightTimelineCaption => IsWholePull
+        ? "Damage per second for the whole pull"
+        : $"Damage to {SelectedFightTarget.EnemyName} · DPS uses full pull duration";
+
+    private void ApplyFightTarget(FightTargetOption target)
+    {
+        _selectedFightTarget = target;
+        if (!IsWholePull && _breakdownMode == BreakdownMode.Healing)
+            SetBreakdownMode(BreakdownMode.Offense);
+        RaisePropertyChanged(nameof(SelectedFightTarget));
+        RaisePropertyChanged(nameof(IsWholePull));
+        RaisePropertyChanged(nameof(WholePullOnlyVisibility));
+        RaisePropertyChanged(nameof(EnemyOnlyVisibility));
+        RaisePropertyChanged(nameof(FightTimelineCaption));
+    }
+
     public long MaxDamage { get => _maxDamage; private set => SetProperty(ref _maxDamage, value); }
     public bool CombinePetDamage
     {
@@ -297,8 +366,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         set
         {
             if (!SetProperty(ref _combinePetDamage, value)) return;
-            _cachedCombineDataVersion = -1;
-            _cachedCombinedAggregates = null;
+            _cachedFightTarget = null;
             _dataVersion++;
             _renderedDataVersion = -1;
             RefreshDisplay(force: true);
@@ -605,6 +673,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void SetBreakdownMode(BreakdownMode mode)
     {
+        if (mode == BreakdownMode.Healing && !IsWholePull) return;
         if (_breakdownMode == mode) return;
         _breakdownMode = mode;
         RaiseBreakdownProperties();
@@ -660,8 +729,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         DotSpellTracker.ClearRuntime();
         ControlSpellTracker.ClearRuntime();
         HostileSpellTracker.ClearRuntime();
+        _recast.Reset();
+        _recastTable = RecastTable.Empty;
+        RecastBars.Clear();
         EncounterHistory.Clear();
         _archivedStarts.Clear();
+        UpdateRecentAverage();
         _dataVersion++;
         _renderedDataVersion = -1;
         _lastRenderedSecond = -1;
@@ -680,8 +753,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             liveStart = await LogFileMonitor.CaptureLiveStartAsync(path, cancellationToken);
             var groupRestoreTask = Task.Run(() => GroupContextRestorer.RestoreAsync(path, liveStart.ResumePosition,
                 parser, group, cancellationToken), cancellationToken);
-            await Task.WhenAll(spellCatalogTask, groupRestoreTask, levelTask);
+            var recastTask = Task.Run(() => RecastTable.TryLoadForLog(path), cancellationToken);
+            await Task.WhenAll(spellCatalogTask, groupRestoreTask, levelTask, recastTask);
             _spellDataCatalog = await spellCatalogTask;
+            _recastTable = await recastTask;
             _abilityIconCache.Clear();
             if (await levelTask is { } level) _characterLevel = level;
             RaisePropertyChanged(nameof(SpellCatalog));
@@ -710,15 +785,14 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
         RefreshDisplay(force: true);
         StatusText = "LIVE • Monitoring log";
-        var monitorParser = _parser;
         var monitorGeneration = _parseGeneration;
-        _monitor = new LogFileMonitor(path, liveStart.ResumePosition,
-            (line, cancellation) => ParseAndQueueAsync(line, monitorParser, monitorGeneration, cancellation),
-            isHealthy => ReportMonitorHealthAsync(monitorGeneration, isHealthy),
-            liveStart.DiscardInitialPartialLine);
-        var skyScan = SkyTracker.ScanCharacterLogAsync(path, liveStart.ResumePosition, cancellationToken);
+        _monitor = new LogFileMonitor(path, liveStart,
+            (line, boundaryContextOnly, cancellation) =>
+                ParseAndQueueAsync(line, parser, monitorGeneration, boundaryContextOnly, cancellation),
+            isHealthy => ReportMonitorHealthAsync(monitorGeneration, isHealthy));
+        _ = RaidTracker.AttachAsync(path, liveStart.ResumePosition, identity.Character, identity.Server, cancellationToken);
         _monitor.Start();
-        _ = skyScan;
+        _ = SkyTracker.ScanCharacterLogAsync(path, liveStart.ResumePosition, cancellationToken);
         return true;
     }
 
@@ -771,7 +845,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     private async Task ParseAndQueueAsync(string line, LogLineParser parser, int generation,
-        CancellationToken cancellationToken)
+        bool boundaryContextOnly, CancellationToken cancellationToken)
     {
         if (generation != Volatile.Read(ref _parseGeneration) ||
             !parser.TryParse(line, out var parsed) || parsed is null) return;
@@ -783,7 +857,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
-        _parsedLines.Enqueue(new QueuedParsedLine(generation, parsed));
+        _parsedLines.Enqueue(new QueuedParsedLine(generation, parsed, boundaryContextOnly));
         ScheduleParsedLineDrain();
     }
 
@@ -814,7 +888,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             while (remaining-- > 0 && _parsedLines.TryDequeue(out var queued))
             {
                 _parsedQueueSlots.Release();
-                if (queued.Generation == generation) ProcessParsedLine(queued.Parsed);
+                if (queued.Generation != generation) continue;
+                if (queued.BoundaryContextOnly) RestoreMonitorBoundary(queued.Parsed);
+                else ProcessParsedLine(queued.Parsed);
             }
         }
         finally
@@ -822,6 +898,18 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             Volatile.Write(ref _drainScheduled, 0);
             if (!_parsedLines.IsEmpty) ScheduleParsedLineDrain();
         }
+    }
+
+    private void RestoreMonitorBoundary(ParsedLogLine parsed)
+    {
+        // The line started before live monitoring, but neither reader owned it
+        // until its newline arrived. Recover raid/group context without live effects.
+        RaidTracker.Observe(parsed.Timestamp, parsed.Message, _group);
+        if (_group is not { } group) return;
+        group.Process(parsed.Message, parsed.Timestamp);
+        if (parsed.Healing is not null) group.ObserveHealing(parsed.Healing);
+        if (parsed.Damage is not null) group.ObserveDamage(parsed.Damage);
+        if (parsed.Outcome is not null) group.ObserveOutcome(parsed.Outcome);
     }
 
     private void ClearParsedLines()
@@ -894,6 +982,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         QuestTracker.ObserveLootMessage(parsed.Message);
         SkyTracker.ObserveLootMessage(parsed.Message);
+        RaidTracker.Observe(parsed.Timestamp, parsed.Message, _group);
+        _potentialDropAlerts.Observe(parsed.Message);
+        _recast.Observe(parsed.Timestamp, parsed.Message, _recastTable);
         NoteCharacterLevelFromMessage(parsed.Message);
 
         if (_buffTracker.ShouldProcessMessage(parsed.Message))
@@ -910,16 +1001,13 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         var priorFinalized = _encounter.IsFinalized;
         var priorMode = _group.IsGrouped ? "GROUP" : "SOLO";
         var eventTimestamp = parsed.Damage?.Timestamp ?? parsed.Outcome?.Timestamp;
-        var mayStartNewEncounter = priorStart.HasValue && eventTimestamp.HasValue &&
-                                   (priorFinalized || (_encounter.CompletionCandidateAt.HasValue &&
-                                    eventTimestamp.Value - _encounter.CompletionCandidateAt.Value >=
-                                    _encounter.KillCompletionGrace) || (_encounter.LastDamageAt.HasValue &&
-                                    eventTimestamp.Value - _encounter.LastDamageAt.Value > _encounter.EncounterTimeout));
         // The refresh timer usually archives a finished encounter before the next log
         // line arrives, and Archive ignores a start that is already recorded, so
         // cloning the aggregate again would be pure waste.
-        var priorSnapshot = mayStartNewEncounter && !_archivedStarts.Contains(priorStart!.Value)
-            ? _encounter.CreateSnapshot(_encounter.CompletionCandidateAt ?? _encounter.LastDamageAt ?? parsed.Timestamp)
+        var priorSnapshot = priorStart.HasValue && eventTimestamp.HasValue &&
+                            !_archivedStarts.Contains(priorStart.Value) &&
+                            _encounter.GetClosingTime(eventTimestamp.Value) is { } closeAt
+            ? _encounter.CreateSnapshot(closeAt, _group)
             : null;
 
         var change = _group.Process(parsed.Message, parsed.Timestamp);
@@ -930,7 +1018,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         if (priorStart.HasValue && change.Kind is GroupChangeKind.EnteredGroup or GroupChangeKind.LocalPlayerLeft)
         {
             var boundaryTime = _encounter.CompletionCandidateAt ?? _encounter.LastDamageAt ?? parsed.Timestamp;
-            if (_encounter.CreateSnapshot(boundaryTime)
+            if (_encounter.CreateSnapshot(boundaryTime, _group)
                 is { } boundarySnapshot)
             {
                 Archive(boundarySnapshot, priorMode, SnapshotLiveFightLog(boundarySnapshot.StartedAt, boundarySnapshot.EndedAt));
@@ -940,7 +1028,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             _encounter.FinalizeAt(boundaryTime);
         }
 
-        _encounter.ApplyGroupChange(change);
+        _encounter.ApplyGroupChange(change, parsed.Timestamp);
         if (EncounterTracker.ShouldProcessMessage(parsed.Message))
             _encounter.ProcessMessage(parsed.Timestamp, parsed.Message);
         if (parsed.Damage is not null) _encounter.Process(parsed.Damage, _group);
@@ -950,11 +1038,20 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         if (priorStart.HasValue && _encounter.StartedAt != priorStart && priorSnapshot is not null)
             Archive(priorSnapshot, priorMode, SnapshotLiveFightLog(priorSnapshot.StartedAt, priorSnapshot.EndedAt));
-        if (_encounter.StartedAt.HasValue && _encounter.StartedAt != priorStart)
+        if (_encounter.StartedAt is { } currentStart && currentStart != priorStart)
         {
-            BeginLiveFightLog(_encounter.StartedAt.Value);
-            if (SelectedHistory is { IsLive: false })
-                SelectLiveHistory();
+            if (priorStart is { } previousStart && currentStart < previousStart)
+            {
+                // Replaying older group damage extended this pull backwards; keep
+                // the later lines we already captured for this same encounter.
+                _liveFightLogEncounterStart = currentStart;
+            }
+            else
+            {
+                BeginLiveFightLog(currentStart);
+                if (SelectedHistory is { IsLive: false })
+                    SelectLiveHistory();
+            }
         }
 
         CaptureFightLogLine(parsed);
@@ -980,7 +1077,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _encounter.FinalizeIfInactive(finalizeAt);
         if (!wasFinalized && _encounter.IsFinalized) _dataVersion++;
         if (_encounter.IsFinalized && _encounter.StartedAt is { } startedAt && !_archivedStarts.Contains(startedAt) &&
-            _encounter.CreateSnapshot(finalizeAt) is { } finished &&
+            _encounter.CreateSnapshot(finalizeAt, _group) is { } finished &&
             Archive(finished, _group.IsGrouped ? "GROUP" : "SOLO",
                 SnapshotLiveFightLog(finished.StartedAt, finished.EndedAt)))
         {
@@ -991,97 +1088,98 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         var history = SelectedHistory;
         var viewingArchive = history is { IsLive: false, Snapshot: not null };
         var snapshot = viewingArchive ? history!.Snapshot : null;
-        var seconds = snapshot is null ? _encounter.GetElapsedSeconds(finalizeAt) : history!.Seconds;
+        var liveSeconds = _encounter.GetElapsedSeconds(finalizeAt);
+        var seconds = snapshot is null ? liveSeconds : history!.Seconds;
         var renderedSecond = (long)Math.Floor(seconds);
-        if (!force && viewingArchive && ReferenceEquals(_renderedHistory, history) &&
-            _renderedDataVersion == _dataVersion)
-        {
-            UpdateLiveHistoryCard(_cachedLiveCardDamage, _cachedLiveCardDps);
-            return;
-        }
-        if (!force && _renderedDataVersion == _dataVersion && _lastRenderedSecond == renderedSecond &&
-            ReferenceEquals(_renderedHistory, history))
-        {
-            UpdateLiveHistoryCard(_cachedLiveCardDamage, _cachedLiveCardDps);
-            return;
-        }
 
-        if (!force && _renderedDataVersion != _dataVersion && _lastRenderedSecond == renderedSecond &&
+        if (!force && !viewingArchive && _renderedDataVersion != _dataVersion && _lastRenderedSecond == renderedSecond &&
             (now - _lastFullDisplayRefreshUtc).TotalMilliseconds < MinFullDisplayRefreshMs)
         {
             return;
         }
 
-        if (!force && !IsDpsModuleActive && !IsDpsOverlayOpen && !viewingArchive)
+        CombatantAggregate[]? liveAggregates = null;
+        if (_liveCardDataVersion != _dataVersion)
         {
-            RefreshDisplaySummaryOnly(seconds, history, viewingArchive);
-            _renderedDataVersion = _dataVersion;
-            _lastRenderedSecond = renderedSecond;
-            _renderedHistory = history;
+            liveAggregates = _encounter.CreateCombatantArray();
+            _cachedLiveCardDamage = liveAggregates.Where(item =>
+                item.Name.Equals(CharacterName, StringComparison.OrdinalIgnoreCase) ||
+                (CombinePetDamage && GetLiveOwner(item)?.Equals(CharacterName, StringComparison.OrdinalIgnoreCase) == true))
+                .Sum(item => item.Damage);
+            _liveCardDataVersion = _dataVersion;
+        }
+        var liveWarmingUp = _encounter.StartedAt.HasValue && !_encounter.IsFinalized && liveSeconds < 3;
+        UpdateLiveHistoryCard(_cachedLiveCardDamage, liveWarmingUp ? 0 : _cachedLiveCardDamage / Math.Max(1, liveSeconds));
+
+        ModeText = viewingArchive ? history!.Mode : (_group.IsGrouped ? "GROUP" : "SOLO");
+        EncounterTime = FormattableString.Invariant($"{renderedSecond / 60}:{renderedSecond % 60:00}");
+        DpsOverlayFightState = viewingArchive ? "HISTORY" :
+            !_encounter.StartedAt.HasValue ? "READY" : _encounter.IsFinalized ? "LAST" : "LIVE";
+        if (!force && !IsDpsModuleActive && !IsDpsOverlayOpen && !viewingArchive) return;
+
+        if (!force && ReferenceEquals(_renderedHistory, history) &&
+            (viewingArchive && IsFightDisplayCached(snapshot) ||
+             _renderedDataVersion == _dataVersion && _lastRenderedSecond == renderedSecond))
+        {
             return;
         }
 
         _lastFullDisplayRefreshUtc = now;
-        var rawAggregates = snapshot is not null
-            ? snapshot.Combatants.ToArray()
-            : _encounter.CreateCombatantArray();
-        var combined = GetCombinedAggregates(rawAggregates);
-        var aggregates = combined
-            .OrderByDescending(item => item.Damage / Math.Max(1, seconds))
-            .ThenByDescending(item => item.Damage)
-            .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        var hasEncounter = snapshot is not null || _encounter.StartedAt.HasValue;
-        var isWarmingUp = snapshot is null && hasEncounter && !_encounter.IsFinalized && seconds < 3;
+        var rebuild = !IsFightDisplayCached(snapshot);
+        if (rebuild)
+        {
+            var raw = snapshot?.Combatants.ToArray() ?? liveAggregates ?? _encounter.CreateCombatantArray();
+            UpdateFightTargets(raw);
+            if (CombinePetDamage && snapshot is null)
+            {
+                // A late pet bind can resolve live rows. Archive rows retain only their
+                // own encounter's ownership, regardless of the current group.
+                foreach (var actor in raw) actor.OwnerName = GetLiveOwner(actor);
+            }
 
-        ModeText = viewingArchive ? history!.Mode : (_group.IsGrouped ? "GROUP" : "SOLO");
-        EncounterTime = TimeSpan.FromSeconds(seconds).ToString(@"m\:ss", CultureInfo.InvariantCulture);
-        var localSources = aggregates.Where(item =>
-            item.Name.Equals(CharacterName, StringComparison.OrdinalIgnoreCase) ||
-            (CombinePetDamage && item.OwnerName?.Equals(CharacterName, StringComparison.OrdinalIgnoreCase) == true))
-            .ToArray();
-        var localPlayer = localSources.Length == 0
-            ? null
-            : new CombatantAggregate(CharacterName) { Damage = localSources.Sum(item => item.Damage) };
+            var selected = IsWholePull ? raw : EncounterSplit.Project(raw, SelectedFightTarget.EnemyName!);
+            _displayedFightAggregates = OrderFightAggregates(CombinePetDamage
+                ? FightStats.CombinePetAggregates(selected)
+                : selected);
+            _cachedFightSnapshot = snapshot;
+            _cachedFightDataVersion = _dataVersion;
+            _cachedFightTarget = SelectedFightTarget;
+        }
 
-        PopulateCombatants(aggregates, seconds, isWarmingUp);
+        var timelineLength = IsWholePull ? 0 : (int)renderedSecond + 1;
+        if (rebuild || timelineLength != _displayedFightTimelineLength)
+        {
+            FightTimeline = CombatantViewModel.BuildDpsTimeline(FightStats.SumDamageBySecond(
+                _displayedFightAggregates.Select(item => (IReadOnlyList<long>)item.DamageBySecond)), timelineLength);
+        }
+
+        _displayedFightTimelineLength = timelineLength;
+        _displayedFightSeconds = seconds;
+        _displayedFightWarmingUp = !viewingArchive && liveWarmingUp;
+        if (rebuild)
+            DpsOverlayFightTitle = SelectedFightTarget.EnemyName is { } enemy
+                ? MobDisplayName.Format(enemy)
+                : viewingArchive ? history!.TargetNames :
+                    _encounter.StartedAt.HasValue ? FormatLiveOverlayTargets() : "Waiting for combat";
+        PopulateCombatants(_displayedFightAggregates, seconds, _displayedFightWarmingUp);
         MaxDamage = Math.Max(1, Combatants.FirstOrDefault()?.Damage ?? 1);
-        _cachedLiveCardDamage = localPlayer?.Damage ?? 0;
-        _cachedLiveCardDps = localPlayer is null || !hasEncounter || isWarmingUp
-            ? 0
-            : localPlayer.Damage / Math.Max(1, seconds);
-        UpdateLiveHistoryCard(_cachedLiveCardDamage, _cachedLiveCardDps);
         _renderedDataVersion = _dataVersion;
         _lastRenderedSecond = renderedSecond;
         _renderedHistory = history;
     }
 
-    private void RefreshDisplaySummaryOnly(double seconds, EncounterHistoryViewModel? history, bool viewingArchive)
-    {
-        ModeText = viewingArchive ? history!.Mode : (_group!.IsGrouped ? "GROUP" : "SOLO");
-        var rawAggregates = _encounter!.CreateCombatantArray();
-        var combined = GetCombinedAggregates(rawAggregates);
-        EncounterTime = TimeSpan.FromSeconds(seconds).ToString(@"m\:ss", CultureInfo.InvariantCulture);
-        var hasEncounter = _encounter.StartedAt.HasValue;
-        var isWarmingUp = hasEncounter && !_encounter.IsFinalized && seconds < 3;
-        var localSources = combined.Where(item =>
-            item.Name.Equals(CharacterName, StringComparison.OrdinalIgnoreCase) ||
-            (CombinePetDamage && item.OwnerName?.Equals(CharacterName, StringComparison.OrdinalIgnoreCase) == true))
-            .ToArray();
-        var localPlayer = localSources.Length == 0
-            ? null
-            : new CombatantAggregate(CharacterName) { Damage = localSources.Sum(item => item.Damage) };
-        _cachedLiveCardDamage = localPlayer?.Damage ?? 0;
-        _cachedLiveCardDps = localPlayer is null || !hasEncounter || isWarmingUp
-            ? 0
-            : localPlayer.Damage / Math.Max(1, seconds);
-        UpdateLiveHistoryCard(_cachedLiveCardDamage, _cachedLiveCardDps);
-    }
-
     private void OnRefreshTimer()
     {
         RefreshDisplay();
+        SyncRecastBars();
         var now = DateTime.Now;
+        var raidNow = DateTimeOffset.Now;
+        if ((raidNow - _lastRaidClock).TotalSeconds >= 30)
+        {
+            _lastRaidClock = raidNow;
+            RaidTracker.Flush();
+            RaidTracker.Refresh(raidNow);
+        }
         var refreshRuleUi = ShouldRefreshSpellRuleUi(now);
         var refreshBuffOverlay = IsBuffOverlayOpen &&
             (now - _lastOverlayRefreshUtc).TotalMilliseconds >= OverlayRefreshIntervalMs;
@@ -1351,230 +1449,18 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         IsControlOverlayOpen || IsHostileOverlayOpen ||
         (now - _lastBuffRuleUiRefreshUtc).TotalMilliseconds >= SpellRuleUiRefreshIntervalMs;
 
-    private CombatantAggregate[] GetCombinedAggregates(CombatantAggregate[] raw)
+    private bool IsFightDisplayCached(EncounterSnapshot? snapshot) =>
+        ReferenceEquals(snapshot, _cachedFightSnapshot) &&
+        (snapshot is not null || _cachedFightDataVersion == _dataVersion) &&
+        SelectedFightTarget == _cachedFightTarget;
+
+    private string? GetLiveOwner(CombatantAggregate actor)
     {
-        if (!CombinePetDamage) return raw;
-
-        // Stamp ownership from the live pet map so combine still works if a combatant
-        // row was created before the Master tell / summon bind landed.
-        if (_group is not null)
-        {
-            for (var i = 0; i < raw.Length; i++)
-            {
-                var combatant = raw[i];
-                if (!string.IsNullOrWhiteSpace(combatant.OwnerName)) continue;
-                if (!_group.TryGetPetOwner(combatant.Name, out var owner) ||
-                    string.IsNullOrWhiteSpace(owner) ||
-                    combatant.Name.Equals(owner, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                combatant.OwnerName = owner;
-            }
-        }
-
-        if (_cachedCombinedAggregates is not null &&
-            _cachedCombineDataVersion == _dataVersion &&
-            _cachedCombinePetDamage)
-        {
-            return _cachedCombinedAggregates;
-        }
-
-        _cachedCombinedAggregates = CombinePetAggregates(raw);
-        _cachedCombineDataVersion = _dataVersion;
-        _cachedCombinePetDamage = true;
-        return _cachedCombinedAggregates;
-    }
-
-    private static CombatantAggregate[] CombinePetAggregates(CombatantAggregate[] aggregates)
-    {
-        var hasPets = false;
-        for (var i = 0; i < aggregates.Length; i++)
-        {
-            if (!string.IsNullOrWhiteSpace(aggregates[i].OwnerName))
-            {
-                hasPets = true;
-                break;
-            }
-        }
-        if (!hasPets) return aggregates;
-
-        var owners = aggregates.Where(item => string.IsNullOrWhiteSpace(item.OwnerName))
-            .ToDictionary(item => item.Name, StringComparer.OrdinalIgnoreCase);
-        var petsByOwner = aggregates.Where(item => !string.IsNullOrWhiteSpace(item.OwnerName))
-            .GroupBy(item => item.OwnerName!, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
-
-        foreach (var ownerName in petsByOwner.Keys) owners.TryAdd(ownerName, new CombatantAggregate(ownerName));
-
-        var combinedOwners = new CombatantAggregate[owners.Count];
-        var index = 0;
-        foreach (var owner in owners.Values)
-        {
-            var pets = petsByOwner.GetValueOrDefault(owner.Name) ?? [];
-            long petDamage = 0, petHits = 0, petMeleeHits = 0, petSpellHits = 0;
-            long petMeleeCrit = 0, petSpellCrit = 0, petMisses = 0, petFizzles = 0, petResists = 0;
-            long petMeleeDamage = 0;
-            var petMeleeMin = 0;
-            var petMeleeMax = 0;
-            long petTaken = 0, petInHits = 0, petInMelee = 0, petInMisses = 0;
-            long petDodges = 0, petParries = 0, petBlocks = 0, petRipostes = 0;
-            long petAbsorbed = 0, petSpellAbsorbs = 0, petInSpellResists = 0;
-            long petStunsLanded = 0, petStunsTaken = 0, petHealing = 0, petPotential = 0;
-            long petDirectHeals = 0, petHots = 0, petCritHeals = 0;
-            foreach (var pet in pets)
-            {
-                petDamage += pet.Damage;
-                petHits += pet.Hits;
-                petMeleeHits += pet.MeleeHits;
-                petSpellHits += pet.SpellHits;
-                petMeleeCrit += pet.MeleeCriticalHits;
-                petSpellCrit += pet.SpellCriticalHits;
-                petMeleeDamage += pet.MeleeDamage;
-                if (pet.MeleeHitMin > 0 && (petMeleeMin == 0 || pet.MeleeHitMin < petMeleeMin))
-                    petMeleeMin = pet.MeleeHitMin;
-                if (pet.MeleeHitMax > petMeleeMax) petMeleeMax = pet.MeleeHitMax;
-                petMisses += pet.Misses;
-                petFizzles += pet.SpellFizzles;
-                petResists += pet.SpellResists;
-                petTaken += pet.DamageTaken;
-                petInHits += pet.IncomingHits;
-                petInMelee += pet.IncomingMeleeHits;
-                petInMisses += pet.IncomingMisses;
-                petDodges += pet.Dodges;
-                petParries += pet.Parries;
-                petBlocks += pet.Blocks;
-                petRipostes += pet.Ripostes;
-                petAbsorbed += pet.Absorbed;
-                petSpellAbsorbs += pet.SpellAbsorbs;
-                petInSpellResists += pet.IncomingSpellResists;
-                petStunsLanded += pet.StunsLanded;
-                petStunsTaken += pet.StunsTaken;
-                petHealing += pet.Healing;
-                petPotential += pet.PotentialHealing;
-                petDirectHeals += pet.DirectHeals;
-                petHots += pet.HealOverTimeTicks;
-                petCritHeals += pet.CriticalHeals;
-            }
-
-            var combined = new CombatantAggregate(owner.Name)
-            {
-                Damage = owner.Damage + petDamage,
-                Hits = owner.Hits + (int)petHits,
-                MeleeHits = owner.MeleeHits + (int)petMeleeHits,
-                SpellHits = owner.SpellHits + (int)petSpellHits,
-                MeleeCriticalHits = owner.MeleeCriticalHits + (int)petMeleeCrit,
-                SpellCriticalHits = owner.SpellCriticalHits + (int)petSpellCrit,
-                MeleeDamage = owner.MeleeDamage + petMeleeDamage,
-                MeleeHitMin = MinPositive(owner.MeleeHitMin, petMeleeMin),
-                MeleeHitMax = Math.Max(owner.MeleeHitMax, petMeleeMax),
-                Misses = owner.Misses + (int)petMisses,
-                SpellFizzles = owner.SpellFizzles + (int)petFizzles,
-                SpellResists = owner.SpellResists + (int)petResists,
-                DamageTaken = owner.DamageTaken + petTaken,
-                IncomingHits = owner.IncomingHits + (int)petInHits,
-                IncomingMeleeHits = owner.IncomingMeleeHits + (int)petInMelee,
-                IncomingMisses = owner.IncomingMisses + (int)petInMisses,
-                Dodges = owner.Dodges + (int)petDodges,
-                Parries = owner.Parries + (int)petParries,
-                Blocks = owner.Blocks + (int)petBlocks,
-                Ripostes = owner.Ripostes + (int)petRipostes,
-                Absorbed = owner.Absorbed + (int)petAbsorbed,
-                SpellAbsorbs = owner.SpellAbsorbs + (int)petSpellAbsorbs,
-                IncomingSpellResists = owner.IncomingSpellResists + (int)petInSpellResists,
-                StunsLanded = owner.StunsLanded + (int)petStunsLanded,
-                StunsTaken = owner.StunsTaken + (int)petStunsTaken,
-                Healing = owner.Healing + petHealing,
-                PotentialHealing = owner.PotentialHealing + petPotential,
-                DirectHeals = owner.DirectHeals + (int)petDirectHeals,
-                HealOverTimeTicks = owner.HealOverTimeTicks + (int)petHots,
-                CriticalHeals = owner.CriticalHeals + (int)petCritHeals
-            };
-
-            MergeAbilities(combined.Abilities, owner.Abilities.Values);
-            MergeAbilities(combined.IncomingAbilities,
-                pets.Prepend(owner).SelectMany(combatant => combatant.IncomingAbilities.Values));
-            MergeAbilities(combined.HealingAbilities,
-                pets.Prepend(owner).SelectMany(combatant => combatant.HealingAbilities.Values));
-            MergeTargets(combined.Targets, pets.Prepend(owner).SelectMany(combatant => combatant.Targets.Values));
-            MergeDamageBySecond(combined.DamageBySecond, pets.Prepend(owner).Select(c => c.DamageBySecond));
-            MergeDamageBySecond(combined.OwnerDamageBySecond, [owner.DamageBySecond]);
-            if (pets.Length > 0)
-                MergeDamageBySecond(combined.PetDamageBySecond, pets.Select(c => c.DamageBySecond));
-
-            if (petDamage > 0)
-            {
-                var petSummary = new AbilityAggregate("PET DMG") { Damage = petDamage };
-                foreach (var abilityGroup in pets.SelectMany(pet => pet.Abilities.Values)
-                             .GroupBy(ability => SpellNameNormalizer.GetFamilyName(ability.Name),
-                                 StringComparer.OrdinalIgnoreCase))
-                {
-                    var display = abilityGroup.OrderByDescending(item => item.Name.Length).First().Name;
-                    petSummary.Children[abilityGroup.Key] = new AbilityAggregate(display)
-                    {
-                        Damage = abilityGroup.Sum(item => item.Damage),
-                        Hits = abilityGroup.Sum(item => item.Hits),
-                        ProcHits = abilityGroup.Sum(item => item.ProcHits),
-                        ProcDamage = abilityGroup.Sum(item => item.ProcDamage)
-                    };
-                }
-                combined.Abilities[petSummary.Name] = petSummary;
-            }
-            combinedOwners[index++] = combined;
-        }
-        return combinedOwners;
-    }
-
-    private static void MergeAbilities(Dictionary<string, AbilityAggregate> destination,
-        IEnumerable<AbilityAggregate> abilities)
-    {
-        foreach (var ability in abilities)
-        {
-            var key = SpellNameNormalizer.GetFamilyName(ability.Name);
-            if (!destination.TryGetValue(key, out var aggregate))
-            {
-                aggregate = new AbilityAggregate(ability.Name);
-                destination[key] = aggregate;
-            }
-            else
-            {
-                aggregate.PreferDisplayName(ability.Name);
-            }
-            aggregate.Damage += ability.Damage;
-            aggregate.Hits += ability.Hits;
-            aggregate.ProcHits += ability.ProcHits;
-            aggregate.ProcDamage += ability.ProcDamage;
-        }
-    }
-
-    private static void MergeTargets(Dictionary<string, TargetAggregate> destination,
-        IEnumerable<TargetAggregate> targets)
-    {
-        foreach (var target in targets)
-        {
-            if (!destination.TryGetValue(target.Name, out var aggregate))
-            {
-                aggregate = new TargetAggregate(target.Name);
-                destination[target.Name] = aggregate;
-            }
-            aggregate.Damage += target.Damage;
-            MergeAbilities(aggregate.Abilities, target.Abilities.Values);
-        }
-    }
-
-    private static int MinPositive(int left, int right)
-    {
-        if (left <= 0) return right;
-        if (right <= 0) return left;
-        return Math.Min(left, right);
-    }
-
-    private static void MergeDamageBySecond(List<long> destination, IEnumerable<List<long>> sources)
-    {
-        foreach (var source in sources)
-        {
-            while (destination.Count < source.Count) destination.Add(0);
-            for (var i = 0; i < source.Count; i++)
-                destination[i] += source[i];
-        }
+        if (!string.IsNullOrWhiteSpace(actor.OwnerName)) return actor.OwnerName;
+        return _group!.TryGetPetOwner(actor.Name, out var owner) &&
+               !actor.Name.Equals(owner, StringComparison.OrdinalIgnoreCase)
+            ? owner
+            : null;
     }
 
     private ImageSource GetCachedAbilityIcon(string abilityName)
@@ -1587,43 +1473,121 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void RefreshSelectedCombatantRow()
     {
-        if (SelectedCombatant is null || _encounter is null || _group is null) return;
-        var now = DateTime.Now;
-        var finalizeAt = _lastLogTimestamp is { } logTs && _lastLogWallClock is { } wall
-            ? logTs + (now - wall)
-            : now;
-        var history = SelectedHistory;
-        var viewingArchive = history is { IsLive: false, Snapshot: not null };
-        var snapshot = viewingArchive ? history!.Snapshot : null;
-        var seconds = snapshot is null
-            ? _encounter.GetElapsedSeconds(finalizeAt)
-            : history!.Seconds;
-        var hasEncounter = snapshot is not null || _encounter.StartedAt.HasValue;
-        var isWarmingUp = snapshot is null && hasEncounter && !_encounter.IsFinalized && seconds < 3;
-        var rawAggregates = snapshot is null
-            ? _encounter.CreateCombatantArray()
-            : snapshot.Combatants.ToArray();
-        var aggregates = GetCombinedAggregates(rawAggregates)
-            .OrderByDescending(item => item.Damage / Math.Max(1, seconds))
-            .ThenByDescending(item => item.Damage)
+        if (SelectedCombatant is not { } row) return;
+        var index = Combatants.IndexOf(row);
+        if ((uint)index >= (uint)_displayedFightAggregates.Length) return;
+        ApplyCombatantRow(row, _displayedFightAggregates[index], _displayedFightSeconds,
+            _displayedFightWarmingUp, index + 1);
+    }
+
+    internal void ToggleDpsOverlayDetails(CombatantViewModel row)
+    {
+        var index = Combatants.IndexOf(row);
+        if ((uint)index >= (uint)_displayedFightAggregates.Length) return;
+        if (row.IsDpsOverlayExpanded)
+        {
+            row.IsDpsOverlayExpanded = false;
+            row.UpdateDpsOverlayDamageRows([]);
+        }
+        else
+        {
+            RefreshDpsOverlayDetails(row, _displayedFightAggregates[index]);
+            row.IsDpsOverlayExpanded = true;
+        }
+    }
+
+    private void RefreshDpsOverlayDetails(CombatantViewModel row, CombatantAggregate aggregate) =>
+        row.UpdateDpsOverlayDamageRows(DpsOverlayDamageRow.Create(aggregate,
+            _displayedFightSeconds, _displayedFightWarmingUp, GetCachedAbilityIcon));
+
+    private string FormatLiveOverlayTargets()
+    {
+        var count = FightTargets.Count - 1;
+        if (count == 0) return "Current encounter";
+        var names = string.Join(", ", FightTargets.Skip(1).Take(2)
+            .Select(target => MobDisplayName.Format(target.Label)));
+        return count > 2 ? $"{names} +{count - 2}" : names;
+    }
+
+    private static CombatantAggregate[] OrderFightAggregates(IEnumerable<CombatantAggregate> source) =>
+        // Every row is ranked over the same pull duration, so damage and DPS order are identical.
+        source.OrderByDescending(item => item.Damage)
             .ThenBy(item => item.Name, StringComparer.OrdinalIgnoreCase)
             .ToArray();
-        for (var index = 0; index < aggregates.Length; index++)
-        {
-            var aggregate = aggregates[index];
-            if (!aggregate.Name.Equals(SelectedCombatant.Name, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!string.Equals(aggregate.OwnerName, SelectedCombatant.OwnerName, StringComparison.OrdinalIgnoreCase))
-                continue;
-            ApplyCombatantRow(SelectedCombatant, aggregate, seconds, isWarmingUp, index + 1);
+
+    private void UpdateFightTargets(IEnumerable<CombatantAggregate> raw)
+    {
+        var names = EncounterSplit.EnemyNames(raw);
+        if (names.SequenceEqual(FightTargets.Skip(1).Select(item => item.EnemyName), StringComparer.Ordinal))
             return;
+        var selectedEnemy = SelectedFightTarget.EnemyName;
+        _updatingFightTargets = true;
+        FightTargets.Clear();
+        FightTargets.Add(FightTargetOption.WholePull);
+        foreach (var name in names) FightTargets.Add(new FightTargetOption(name));
+        _updatingFightTargets = false;
+        ApplyFightTarget(FightTargets.FirstOrDefault(item =>
+            string.Equals(item.EnemyName, selectedEnemy, StringComparison.OrdinalIgnoreCase)) ??
+            FightTargetOption.WholePull);
+    }
+
+    private void UpdateRecentAverage()
+    {
+        var values = EncounterHistory.Where(item => !item.IsLive).Take(10).Select(item => item.Dps).ToArray();
+        RecentAverageDpsText = FightStats.FormatRecentAverage(values);
+    }
+
+    private void SyncRecastBars()
+    {
+        var now = DateTime.Now;
+        if (!_recast.Tick(now) && RecastBars.Count == 0) return;
+        var bars = _recast.Bars;
+        if (RecastBars.Count == bars.Count)
+        {
+            for (var i = 0; i < bars.Count; i++)
+            {
+                if (!RecastBars[i].SpellName.Equals(bars[i].SpellName, StringComparison.OrdinalIgnoreCase))
+                {
+                    RebuildRecastBars(now);
+                    return;
+                }
+
+                RecastBars[i].Apply(bars[i], now);
+            }
+
+            return;
+        }
+
+        RebuildRecastBars(now);
+    }
+
+    private void RebuildRecastBars(DateTime now)
+    {
+        RecastBars.Clear();
+        foreach (var bar in _recast.Bars)
+        {
+            var row = new RecastBarViewModel();
+            row.Apply(bar, now);
+            RecastBars.Add(row);
         }
     }
 
     private void PopulateCombatants(CombatantAggregate[] aggregates, double seconds, bool isWarmingUp)
     {
-        var selectedName = CombinePetDamage && !string.IsNullOrWhiteSpace(SelectedCombatant?.OwnerName)
-            ? SelectedCombatant.OwnerName
-            : SelectedCombatant?.Name;
+        var selectedName = SelectedCombatant?.Name;
+        var selectedOwner = SelectedCombatant?.OwnerName;
+        if (CombinePetDamage && !string.IsNullOrWhiteSpace(selectedOwner))
+        {
+            selectedName = selectedOwner;
+            selectedOwner = null;
+        }
+
+        CombatantViewModel? RestoreSelection() =>
+            Combatants.FirstOrDefault(item =>
+                item.Name.Equals(selectedName, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(item.OwnerName, selectedOwner, StringComparison.OrdinalIgnoreCase))
+            ?? Combatants.FirstOrDefault(item => item.Name.Equals(selectedName, StringComparison.OrdinalIgnoreCase))
+            ?? Combatants.FirstOrDefault();
 
         var canUpdateInPlace = Combatants.Count == aggregates.Length;
         if (canUpdateInPlace)
@@ -1643,17 +1607,18 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         {
             for (var index = 0; index < aggregates.Length; index++)
             {
-                if (ReferenceEquals(Combatants[index], SelectedCombatant))
-                    ApplyCombatantRow(Combatants[index], aggregates[index], seconds, isWarmingUp, index + 1);
+                var row = Combatants[index];
+                var aggregate = aggregates[index];
+                if (ReferenceEquals(row, SelectedCombatant))
+                    ApplyCombatantRow(row, aggregate, seconds, isWarmingUp, index + 1);
                 else
-                    Combatants[index].ApplySummary(aggregates[index], seconds, isWarmingUp, index + 1);
+                    row.ApplySummary(aggregate, seconds, isWarmingUp, index + 1, _displayedFightTimelineLength);
+                if (IsDpsOverlayOpen && row.IsDpsOverlayExpanded) RefreshDpsOverlayDetails(row, aggregate);
             }
 
             if (SelectedCombatant is null || !Combatants.Contains(SelectedCombatant))
             {
-                SelectedCombatant = Combatants.FirstOrDefault(item =>
-                                        item.Name.Equals(selectedName, StringComparison.OrdinalIgnoreCase))
-                                    ?? Combatants.FirstOrDefault();
+                SelectedCombatant = RestoreSelection();
             }
             else
             {
@@ -1662,22 +1627,39 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             return;
         }
 
+        var previousRows = Combatants.ToArray();
         Combatants.Clear();
         for (var index = 0; index < aggregates.Length; index++)
         {
-            var row = new CombatantViewModel();
-            ApplyCombatantRow(row, aggregates[index], seconds, isWarmingUp, index + 1);
+            var aggregate = aggregates[index];
+            var row = previousRows.FirstOrDefault(item => item.Name.Equals(aggregate.Name, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(item.OwnerName, aggregate.OwnerName, StringComparison.OrdinalIgnoreCase)) ??
+                new CombatantViewModel();
+            row.ApplySummary(aggregate, seconds, isWarmingUp, index + 1, _displayedFightTimelineLength);
+            if (IsDpsOverlayOpen && row.IsDpsOverlayExpanded) RefreshDpsOverlayDetails(row, aggregate);
             Combatants.Add(row);
         }
 
-        SelectedCombatant = Combatants.FirstOrDefault(item => item.Name.Equals(selectedName, StringComparison.OrdinalIgnoreCase))
-                            ?? Combatants.FirstOrDefault();
+        var next = RestoreSelection();
+        if (ReferenceEquals(SelectedCombatant, next))
+        {
+            // Without a ListBox bound (e.g. during startup), clearing rows does not
+            // itself clear selection. Refresh the inspector even if the row survived.
+            RefreshSelectedCombatantRow();
+            RaiseBreakdownProperties();
+        }
+        else
+        {
+            SelectedCombatant = next;
+        }
     }
 
     private void ApplyCombatantRow(CombatantViewModel row, CombatantAggregate aggregate, double seconds,
         bool isWarmingUp, int rank)
     {
-        var abilities = CreateOrReuseAbilities(row.Abilities, aggregate.Abilities.Values, seconds);
+        var abilities = CreateOrReuseAbilities(row.Abilities, IsWholePull
+            ? aggregate.Abilities.Values
+            : aggregate.Abilities.Values.Where(ability => ability.Hits > 0 || ability.Damage > 0), seconds);
         var incomingAbilities = CreateOrReuseAbilities(row.IncomingAbilities, aggregate.IncomingAbilities.Values, seconds);
         var healingAbilities = CreateOrReuseAbilities(row.HealingAbilities, aggregate.HealingAbilities.Values, seconds);
         var procs = CreateOrReuseAbilities(row.Procs, aggregate.Abilities.Values, seconds, isProc: true);
@@ -1692,7 +1674,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         var mitigations = CreateOrReuseMitigations(row.Mitigations, recorded, mitigationTotal);
 
         row.ApplyAggregate(aggregate, seconds, isWarmingUp, rank, abilities, incomingAbilities,
-            healingAbilities, mitigations, procs);
+            healingAbilities, mitigations, procs, _displayedFightTimelineLength);
     }
 
     private AbilityViewModel[] CreateOrReuseAbilities(AbilityViewModel[]? existing,
@@ -1747,7 +1729,6 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
 
         var procs = source.SelectMany(Flatten)
-            .Where(item => item.ProcDamage > 0)
             .GroupBy(item => SpellNameNormalizer.GetFamilyName(item.Name), StringComparer.OrdinalIgnoreCase)
             .Select(group =>
             {
@@ -1809,6 +1790,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             _archivedStarts.Remove(oldest.StartedAt);
             EncounterHistory.RemoveAt(EncounterHistory.Count - 1);
         }
+
+        UpdateRecentAverage();
         return true;
     }
 
@@ -1897,6 +1880,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         if (_disposed) return;
         _disposed = true;
         _refreshTimer.Stop();
+        RaidTracker.Flush();
         Interlocked.Increment(ref _parseGeneration);
         ClearParsedLines();
         EndPlaySession();

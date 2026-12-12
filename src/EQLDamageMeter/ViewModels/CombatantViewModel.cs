@@ -45,6 +45,8 @@ public sealed class CombatantViewModel : ObservableObject
     private AbilityViewModel[] _mitigations = [];
     private AbilityViewModel[] _healingAbilities = [];
     private AbilityViewModel[] _procs = [];
+    private bool _isDpsOverlayExpanded;
+    private DpsOverlayDamageRow[] _dpsOverlayDamageRows = [];
     private bool _isGraphExpanded;
     private double[] _dpsTimeline = [];
     private double[] _petDpsTimeline = [];
@@ -315,6 +317,21 @@ public sealed class CombatantViewModel : ObservableObject
         set => SetProperty(ref _procs, value);
     }
 
+    public bool IsDpsOverlayExpanded
+    {
+        get => _isDpsOverlayExpanded;
+        internal set => SetProperty(ref _isDpsOverlayExpanded, value);
+    }
+
+    public IReadOnlyList<DpsOverlayDamageRow> DpsOverlayDamageRows => _dpsOverlayDamageRows;
+
+    internal void UpdateDpsOverlayDamageRows(DpsOverlayDamageRow[] rows)
+    {
+        if (_dpsOverlayDamageRows.AsSpan().SequenceEqual(rows)) return;
+        _dpsOverlayDamageRows = rows;
+        RaisePropertyChanged(nameof(DpsOverlayDamageRows));
+    }
+
     public bool IsGraphExpanded
     {
         get => _isGraphExpanded;
@@ -371,46 +388,9 @@ public sealed class CombatantViewModel : ObservableObject
 
     public void ApplyAggregate(CombatantAggregate aggregate, double seconds, bool isWarmingUp, int rank,
         AbilityViewModel[] abilities, AbilityViewModel[] incomingAbilities, AbilityViewModel[] healingAbilities,
-        AbilityViewModel[] mitigations, AbilityViewModel[] procs)
+        AbilityViewModel[] mitigations, AbilityViewModel[] procs, int timelineLength = 0)
     {
-        Name = aggregate.Name;
-        OwnerName = aggregate.OwnerName;
-        Damage = aggregate.Damage;
-        DpsText = isWarmingUp ? "—" : (aggregate.Damage / Math.Max(1, seconds))
-            .ToString("N1", CultureInfo.CurrentCulture);
-        Hits = aggregate.Hits;
-        Misses = aggregate.Misses;
-        MeleeHits = aggregate.MeleeHits;
-        SpellHits = aggregate.SpellHits;
-        MeleeCriticalHits = aggregate.MeleeCriticalHits;
-        SpellCriticalHits = aggregate.SpellCriticalHits;
-        MeleeDamage = aggregate.MeleeDamage;
-        MeleeHitMin = aggregate.MeleeHitMin;
-        MeleeHitMax = aggregate.MeleeHitMax;
-        SpellFizzles = aggregate.SpellFizzles;
-        SpellResists = aggregate.SpellResists;
-        DamageTaken = aggregate.DamageTaken;
-        IncomingHits = aggregate.IncomingHits;
-        IncomingMeleeHits = aggregate.IncomingMeleeHits;
-        IncomingMisses = aggregate.IncomingMisses;
-        Dodges = aggregate.Dodges;
-        Parries = aggregate.Parries;
-        Blocks = aggregate.Blocks;
-        Ripostes = aggregate.Ripostes;
-        Absorbed = aggregate.Absorbed;
-        SpellAbsorbs = aggregate.SpellAbsorbs;
-        IncomingSpellResists = aggregate.IncomingSpellResists;
-        Rank = rank;
-        StunsLanded = aggregate.StunsLanded;
-        StunsTaken = aggregate.StunsTaken;
-        Healing = aggregate.Healing;
-        DirectHeals = aggregate.DirectHeals;
-        HealOverTimeTicks = aggregate.HealOverTimeTicks;
-        CriticalHeals = aggregate.CriticalHeals;
-        HpsText = (aggregate.Healing / Math.Max(1, seconds)).ToString("N1", CultureInfo.CurrentCulture);
-        DpsTimeline = BuildDpsTimeline(
-            aggregate.OwnerDamageBySecond.Count > 0 ? aggregate.OwnerDamageBySecond : aggregate.DamageBySecond);
-        PetDpsTimeline = BuildDpsTimeline(aggregate.PetDamageBySecond);
+        ApplySummary(aggregate, seconds, isWarmingUp, rank, timelineLength);
         Abilities = abilities;
         IncomingAbilities = incomingAbilities;
         HealingAbilities = healingAbilities;
@@ -418,7 +398,8 @@ public sealed class CombatantViewModel : ObservableObject
         Procs = procs;
     }
 
-    public void ApplySummary(CombatantAggregate aggregate, double seconds, bool isWarmingUp, int rank)
+    public void ApplySummary(CombatantAggregate aggregate, double seconds, bool isWarmingUp, int rank,
+        int timelineLength = 0)
     {
         Name = aggregate.Name;
         OwnerName = aggregate.OwnerName;
@@ -455,9 +436,10 @@ public sealed class CombatantViewModel : ObservableObject
         HealOverTimeTicks = aggregate.HealOverTimeTicks;
         CriticalHeals = aggregate.CriticalHeals;
         HpsText = (aggregate.Healing / Math.Max(1, seconds)).ToString("N1", CultureInfo.CurrentCulture);
-        DpsTimeline = BuildDpsTimeline(
-            aggregate.OwnerDamageBySecond.Count > 0 ? aggregate.OwnerDamageBySecond : aggregate.DamageBySecond);
-        PetDpsTimeline = BuildDpsTimeline(aggregate.PetDamageBySecond);
+        var pet = aggregate.PetDamageBySecond;
+        var owner = pet.Count > 0 ? aggregate.OwnerDamageBySecond : aggregate.DamageBySecond;
+        DpsTimeline = owner.Count == 0 ? [] : BuildDpsTimeline(owner, timelineLength);
+        PetDpsTimeline = pet.Count == 0 ? [] : BuildDpsTimeline(pet, timelineLength);
     }
 
     /// <summary>
@@ -466,16 +448,17 @@ public sealed class CombatantViewModel : ObservableObject
     /// </summary>
     public const int DpsTimelineWindowSeconds = 5;
 
-    public static double[] BuildDpsTimeline(IReadOnlyList<long> damageBySecond)
+    public static double[] BuildDpsTimeline(IReadOnlyList<long> damageBySecond, int minimumLength = 0)
     {
-        if (damageBySecond.Count == 0) return [];
         var window = DpsTimelineWindowSeconds;
-        var points = new double[damageBySecond.Count];
+        var count = damageBySecond.Count;
+        if (count == 0 && minimumLength == 0) return [];
+        var points = new double[Math.Max(count, minimumLength)];
         long windowSum = 0;
-        for (var i = 0; i < damageBySecond.Count; i++)
+        for (var i = 0; i < points.Length; i++)
         {
-            windowSum += damageBySecond[i];
-            if (i >= window)
+            if (i < count) windowSum += damageBySecond[i];
+            if (i >= window && i - window < count)
                 windowSum -= damageBySecond[i - window];
             points[i] = windowSum / (double)window;
         }

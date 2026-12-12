@@ -63,7 +63,8 @@ public sealed class GroupStateTracker(string localPlayerName)
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private static bool IsCharmAbility(string ability) =>
-        CharmAbility.IsMatch(ability) || SpellDataCatalog.LooksLikeBardCharmSongName(ability);
+        CharmAbility.IsMatch(ability) || SpellDataCatalog.LooksLikeBardCharmSongName(ability) ||
+        SpellNameNormalizer.GetFamilyName(ability).Equals("Boltran's Agacerie", StringComparison.OrdinalIgnoreCase);
     private static readonly Regex LocalCompanionSummon = new(
         @"^You summon (?:a |an )?.+ spirit\.$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -84,9 +85,6 @@ public sealed class GroupStateTracker(string localPlayerName)
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex ZoneLoading = new(
         @"^LOADING, PLEASE WAIT\.\.\.$",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
-    private static readonly Regex ZoneEntered = new(
-        @"^You have entered .+\.$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     private string? _pendingInviter;
@@ -269,7 +267,7 @@ public sealed class GroupStateTracker(string localPlayerName)
         if (!ShouldProcessMessage(message)) return new GroupChange(GroupChangeKind.None);
 
         // Gate / zone ends charm and companion control instantly.
-        if (ZoneLoading.IsMatch(message) || ZoneEntered.IsMatch(message))
+        if (ZoneLoading.IsMatch(message) || ZoneLogMessage.IsEntrance(message))
         {
             ClearLocalControlledPets();
             _pendingCharmCasts.Clear();

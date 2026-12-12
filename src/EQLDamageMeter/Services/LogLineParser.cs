@@ -323,10 +323,11 @@ public sealed class LogLineParser(string localPlayerName)
             return Create(timestamp, match, UnattributedNonMeleeSource, DamageCategory.Spell, "Non-melee");
         }
 
-        // Melee/spell/reactive hits all use "for N points of … damage". Gate before the
+        // Melee/spell/reactive hits all use "for N point(s) of … damage". Gate before the
         // heavy Direct/NamedSpell regexes so chat/auction lines with " for " are skipped.
         if (!message.Contains(" for ", StringComparison.OrdinalIgnoreCase) ||
-            !message.Contains("points of", StringComparison.OrdinalIgnoreCase) ||
+            (!message.Contains("points of", StringComparison.OrdinalIgnoreCase) &&
+             !message.Contains("point of", StringComparison.OrdinalIgnoreCase)) ||
             !message.Contains("damage", StringComparison.OrdinalIgnoreCase))
             return null;
 
