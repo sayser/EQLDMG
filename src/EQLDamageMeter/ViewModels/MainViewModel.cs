@@ -369,6 +369,9 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             _cachedFightTarget = null;
             _dataVersion++;
             _renderedDataVersion = -1;
+            foreach (var fight in EncounterHistory)
+                fight.UpdateArchivedDamage(value);
+            UpdateRecentAverage();
             RefreshDisplay(force: true);
         }
     }
@@ -1004,10 +1007,10 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         // The refresh timer usually archives a finished encounter before the next log
         // line arrives, and Archive ignores a start that is already recorded, so
         // cloning the aggregate again would be pure waste.
-        var priorSnapshot = priorStart.HasValue && eventTimestamp.HasValue &&
-                            !_archivedStarts.Contains(priorStart.Value) &&
-                            _encounter.GetClosingTime(eventTimestamp.Value) is { } closeAt
-            ? _encounter.CreateSnapshot(closeAt, _group)
+        var priorSnapshot = priorStart is { } started && !_archivedStarts.Contains(started)
+            ? eventTimestamp is { } combatAt && _encounter.GetClosingTime(combatAt) is { } closeAt
+                ? _encounter.CreateSnapshot(closeAt, _group)
+                : _encounter.CreateSnapshotBeforeZoneChange(parsed.Timestamp, parsed.Message, _group)
             : null;
 
         var change = _group.Process(parsed.Message, parsed.Timestamp);
@@ -1017,7 +1020,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
         if (priorStart.HasValue && change.Kind is GroupChangeKind.EnteredGroup or GroupChangeKind.LocalPlayerLeft)
         {
-            var boundaryTime = _encounter.CompletionCandidateAt ?? _encounter.LastDamageAt ?? parsed.Timestamp;
+            var boundaryTime = _encounter.CompletionTime(parsed.Timestamp);
             if (_encounter.CreateSnapshot(boundaryTime, _group)
                 is { } boundarySnapshot)
             {
@@ -1102,10 +1105,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         if (_liveCardDataVersion != _dataVersion)
         {
             liveAggregates = _encounter.CreateCombatantArray();
-            _cachedLiveCardDamage = liveAggregates.Where(item =>
-                item.Name.Equals(CharacterName, StringComparison.OrdinalIgnoreCase) ||
-                (CombinePetDamage && GetLiveOwner(item)?.Equals(CharacterName, StringComparison.OrdinalIgnoreCase) == true))
-                .Sum(item => item.Damage);
+            _cachedLiveCardDamage = FightStats.GetCharacterDamage(liveAggregates,
+                CharacterName, CombinePetDamage, GetLiveOwner);
             _liveCardDataVersion = _dataVersion;
         }
         var liveWarmingUp = _encounter.StartedAt.HasValue && !_encounter.IsFinalized && liveSeconds < 3;
@@ -1782,7 +1783,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         if (snapshot.Combatants.Count == 0 || !_archivedStarts.Add(snapshot.StartedAt)) return false;
         EnsureLiveHistoryCard();
         EncounterHistory.Insert(1,
-            EncounterHistoryViewModel.CreateArchived(snapshot, mode, CharacterName, logLines));
+            EncounterHistoryViewModel.CreateArchived(snapshot, mode, CharacterName, logLines, CombinePetDamage));
         while (EncounterHistory.Count(item => !item.IsLive) > HistoryLimit)
         {
             var oldest = EncounterHistory[^1];
@@ -1880,7 +1881,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         if (_disposed) return;
         _disposed = true;
         _refreshTimer.Stop();
-        RaidTracker.Flush();
+        RaidTracker.StopAndFlush();
         Interlocked.Increment(ref _parseGeneration);
         ClearParsedLines();
         EndPlaySession();

@@ -531,7 +531,7 @@ public sealed class EncounterTracker(string localPlayerName)
 
         if (ZoneLogMessage.IsEntrance(message))
         {
-            BeginZoneStay(timestamp);
+            Reset();
             return;
         }
 
@@ -649,8 +649,8 @@ public sealed class EncounterTracker(string localPlayerName)
         }
     }
 
-    private DateTime CompletionTime(DateTime fallback) =>
-        CompletionCandidateAt ?? LastDamageAt ?? _lastPresenceAt ?? fallback;
+    internal DateTime CompletionTime(DateTime fallback) =>
+        EndedAt ?? CompletionCandidateAt ?? _lastPresenceAt ?? LastDamageAt ?? fallback;
 
     internal DateTime? GetClosingTime(DateTime now) =>
         IsFinalized ? EndedAt : IsReadyToClose(now) ? CompletionTime(now) : null;
@@ -720,6 +720,10 @@ public sealed class EncounterTracker(string localPlayerName)
             _combatants.Values.Concat(_retiredCombatants).Select(item => CloneCombatant(item, group)).ToArray(),
             _hostileTargets.OrderBy(name => name).ToArray());
     }
+
+    public EncounterSnapshot? CreateSnapshotBeforeZoneChange(DateTime timestamp, string message,
+        GroupStateTracker? group = null) =>
+        ZoneLogMessage.IsEntrance(message) ? CreateSnapshot(CompletionTime(timestamp), group) : null;
 
     public void Reset()
     {
@@ -1105,13 +1109,6 @@ public sealed class EncounterTracker(string localPlayerName)
             foreach (var combatant in _combatants.Values.Concat(_retiredCombatants))
                 combatant.TimelineStartSecond = origin;
         }
-    }
-
-    private void BeginZoneStay(DateTime timestamp)
-    {
-        if (StartedAt.HasValue && !IsFinalized)
-            FinalizeEncounter(LastDamageAt ?? timestamp);
-        Reset();
     }
 
     private static long WholeSecond(DateTime timestamp) => timestamp.Ticks / TimeSpan.TicksPerSecond;

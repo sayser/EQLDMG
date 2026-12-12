@@ -69,24 +69,28 @@ public sealed class EncounterHistoryViewModel : ObservableObject
     };
 
     public static EncounterHistoryViewModel CreateArchived(EncounterSnapshot snapshot, string mode, string characterName,
-        IReadOnlyList<FightLogEntry>? logLines = null)
+        IReadOnlyList<FightLogEntry>? logLines = null, bool combinePetDamage = false)
     {
-        var damage = snapshot.Combatants.FirstOrDefault(item =>
-            item.Name.Equals(characterName, StringComparison.OrdinalIgnoreCase))?.Damage ?? 0;
-        var seconds = Math.Max(1, (snapshot.EndedAt - snapshot.StartedAt).TotalSeconds);
-        return new EncounterHistoryViewModel
+        var card = new EncounterHistoryViewModel
         {
             IsLive = false,
             Snapshot = snapshot,
             CharacterName = characterName,
             StartedAt = snapshot.StartedAt,
             Mode = mode,
-            Damage = damage,
-            Dps = damage / seconds,
             TargetNames = FormatTargets(snapshot.Targets),
             TimeLabel = snapshot.StartedAt.ToString("t"),
             LogLines = logLines ?? []
         };
+        card.UpdateArchivedDamage(combinePetDamage);
+        return card;
+    }
+
+    internal void UpdateArchivedDamage(bool combinePetDamage)
+    {
+        if (Snapshot is not { } snapshot) return;
+        Damage = FightStats.GetCharacterDamage(snapshot.Combatants, CharacterName, combinePetDamage);
+        Dps = Damage / Seconds;
     }
 
     public void UpdateLive(string mode, long damage, double dps, DateTime? startedAt)

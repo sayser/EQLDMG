@@ -38,28 +38,7 @@ public static partial class EqWikiItemUses
                 quests.Add(quest);
 
             if (!string.IsNullOrWhiteSpace(wikitext))
-            {
-                confirmed.UnionWith(ParseExplicitQuestLinks(wikitext));
-
-                var related = RelatedQuestsRegex().Match(wikitext);
-                var linkSource = related.Success ? related.Groups[1].Value : wikitext;
-                foreach (Match match in WikiLinkRegex().Matches(linkSource))
-                {
-                    var link = match.Groups[1].Value.Trim();
-                    if (related.Success)
-                        confirmed.Add(link);
-                    else if (link.Contains("quest", StringComparison.OrdinalIgnoreCase))
-                        quests.Add(link);
-                }
-
-                confirmed.RemoveWhere(EqWikiQuestCatalog.IsExcludedTitle);
-                quests.UnionWith(confirmed);
-                foreach (Match match in RecipeRegex().Matches(wikitext))
-                {
-                    var value = CleanWikiValue(match.Groups[1].Value);
-                    if (value.Length > 0) recipes.Add(value);
-                }
-            }
+                CollectPageUses(wikitext, quests, confirmed, recipes);
 
             foreach (var title in await FetchBacklinksAsync(page, cancellationToken))
             {
@@ -149,7 +128,34 @@ public static partial class EqWikiItemUses
         return value;
     }
 
-    public static IEnumerable<string> ParseExplicitQuestLinks(string wikitext)
+    internal static void CollectPageUses(string wikitext, HashSet<string> quests,
+        HashSet<string> confirmed, HashSet<string> recipes)
+    {
+        var active = EqWikiQuestParser.StripInactiveMarkup(wikitext);
+        confirmed.UnionWith(ParseActiveQuestFields(active));
+
+        var related = RelatedQuestsRegex().Match(active);
+        var linkSource = related.Success ? related.Groups[1].Value : active;
+        foreach (Match match in WikiLinkRegex().Matches(linkSource))
+        {
+            var link = match.Groups[1].Value.Trim();
+            if (related.Success) confirmed.Add(link);
+            else if (link.Contains("quest", StringComparison.OrdinalIgnoreCase)) quests.Add(link);
+        }
+
+        confirmed.RemoveWhere(EqWikiQuestCatalog.IsExcludedTitle);
+        quests.UnionWith(confirmed);
+        foreach (Match match in RecipeRegex().Matches(active))
+        {
+            var value = CleanWikiValue(match.Groups[1].Value);
+            if (value.Length > 0) recipes.Add(value);
+        }
+    }
+
+    public static IEnumerable<string> ParseExplicitQuestLinks(string wikitext) =>
+        ParseActiveQuestFields(EqWikiQuestParser.StripInactiveMarkup(wikitext));
+
+    private static IEnumerable<string> ParseActiveQuestFields(string wikitext)
     {
         foreach (Match match in QuestFieldRegex().Matches(wikitext))
         {

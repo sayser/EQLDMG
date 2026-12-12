@@ -148,21 +148,14 @@ public sealed class QuestTrackerViewModel : ObservableObject
             return;
         }
 
-        if (_catalog.TryResolveTitle(SearchText, out var title))
+        if (_catalog.TryGetExactTitle(SearchText, out var title))
         {
             await LoadQuestAsync(title, cancellationToken);
             return;
         }
 
-        if (_catalog.FindMatches(SearchText, 2).Count > 1)
-        {
-            StatusText = "Pick a quest from the suggestions list or enter the full wiki title.";
-            AmbiguousSearchSubmitted?.Invoke(this, EventArgs.Empty);
-            return;
-        }
-
-        // A newly added page may not exist in the cached suggestions yet.
-        await LoadQuestAsync(SearchText.Trim(), cancellationToken);
+        // A newly added exact page or redirect can outrank cached partial suggestions.
+        await LoadQuestAsync(QuestItemIndex.NormalizeQuestTitle(SearchText), cancellationToken, trySuggestions: true);
     }
 
     public void TrackSuggestedItem(QuestItemRowViewModel item)
@@ -224,7 +217,7 @@ public sealed class QuestTrackerViewModel : ObservableObject
         StatusText = $"Tracked drop: {match.ItemName}";
     }
 
-    private async Task LoadQuestAsync(string title, CancellationToken cancellationToken)
+    private async Task LoadQuestAsync(string title, CancellationToken cancellationToken, bool trySuggestions = false)
     {
         using var request = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _questLoad = request;
@@ -238,6 +231,25 @@ public sealed class QuestTrackerViewModel : ObservableObject
             var (details, error) = await _fetchQuest(title, request.Token);
             if (!ReferenceEquals(_questLoad, request)) return;
             request.Token.ThrowIfCancellationRequested();
+            if (details is null && trySuggestions && error == EqWikiQuestParser.PageNotFound)
+            {
+                var matches = _catalog.FindMatches(title, 2);
+                if (matches.Count > 1)
+                {
+                    StatusText = "Pick a quest from the suggestions list or enter the full wiki title.";
+                    AmbiguousSearchSubmitted?.Invoke(this, EventArgs.Empty);
+                    return;
+                }
+
+                if (matches.Count == 1)
+                {
+                    title = matches[0];
+                    StatusText = $"Loading {title}…";
+                    (details, error) = await _fetchQuest(title, request.Token);
+                    if (!ReferenceEquals(_questLoad, request)) return;
+                    request.Token.ThrowIfCancellationRequested();
+                }
+            }
             if (details is null)
             {
                 StatusText = error ?? "Quest details could not be loaded.";

@@ -174,20 +174,20 @@ public sealed class EqWikiQuestCatalog
 
     public bool TryResolveTitle(string query, out string title)
     {
-        title = string.Empty;
-        if (string.IsNullOrWhiteSpace(query)) return false;
-        var needle = NormalizeTitle(query);
-        var exact = Titles.FirstOrDefault(item => item.Equals(needle, StringComparison.OrdinalIgnoreCase));
-        if (exact is not null)
-        {
-            title = exact;
-            return true;
-        }
-
+        if (TryGetExactTitle(query, out title)) return true;
         var matches = FindMatches(query, 2);
         if (matches.Count != 1) return false;
         title = matches[0];
         return true;
+    }
+
+    internal bool TryGetExactTitle(string query, out string title)
+    {
+        title = "";
+        if (string.IsNullOrWhiteSpace(query)) return false;
+        var needle = NormalizeTitle(query);
+        title = Titles.FirstOrDefault(item => item.Equals(needle, StringComparison.OrdinalIgnoreCase)) ?? "";
+        return title.Length > 0;
     }
 
     public static bool IsExcludedTitle(string? title)

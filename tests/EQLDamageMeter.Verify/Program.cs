@@ -502,6 +502,41 @@ internal static partial class Program
             seb.IsFinalized && seb.EndedAt == sebAt.AddSeconds(43) &&
             seb.GetElapsedSeconds(sebAt.AddSeconds(90)) == 43);
 
+        var lateMiss = new EncounterTracker("Sayser");
+        var boundaryGroup = new GroupStateTracker("Sayser");
+        lateMiss.Process(new DamageEvent(sebAt, "Sayser", "a rat", 60, "Slash", DamageCategory.Melee, false), boundaryGroup);
+        lateMiss.ProcessMessage(sebAt.AddSeconds(1), "You have slain a rat!");
+        lateMiss.ProcessOutcome(new CombatOutcomeEvent(sebAt.AddSeconds(4), "Sayser", "a rat", "Slash",
+            CombatOutcomeKind.MissedAttack), boundaryGroup);
+        var idleAt = sebAt.AddSeconds(4) + lateMiss.EncounterTimeout;
+        lateMiss.FinalizeIfInactive(idleAt.AddSeconds(-1));
+        Check("A late miss during kill grace extends the inactivity deadline",
+            !lateMiss.IsFinalized && lateMiss.CompletionCandidateAt is null);
+        lateMiss.FinalizeIfInactive(idleAt);
+        var missSnapshot = lateMiss.CreateSnapshot(idleAt)!;
+        Check("The archived pull ends at the late miss, with neither the miss nor the idle interval cut into DPS",
+            lateMiss.IsFinalized && missSnapshot.EndedAt == sebAt.AddSeconds(4) &&
+            missSnapshot.Combatants.Single() is { Damage: 60, Misses: 1 } &&
+            EncounterHistoryViewModel.CreateArchived(missSnapshot, "SOLO", "Sayser").Dps == 15);
+
+        var zonePull = new EncounterTracker("Sayser");
+        zonePull.Process(new DamageEvent(sebAt, "Sayser's pet", "a rat", 60, "Bite", DamageCategory.Melee, false), boundaryGroup);
+        zonePull.ProcessMessage(sebAt.AddSeconds(1), "You have slain a rat!");
+        const string restriction = "You have entered an area where levitation effects do not function.";
+        Check("A zone restriction message doesn't archive or reset the pull",
+            zonePull.CreateSnapshotBeforeZoneChange(sebAt.AddSeconds(2), restriction, boundaryGroup) is null);
+        zonePull.ProcessMessage(sebAt.AddSeconds(2), restriction);
+        const string entrance = "You have entered The Emerald Jungle.";
+        var zoned = zonePull.CreateSnapshotBeforeZoneChange(sebAt.AddSeconds(3), entrance, boundaryGroup);
+        zonePull.ApplyGroupChange(boundaryGroup.Process(entrance, sebAt.AddSeconds(3)), sebAt.AddSeconds(3));
+        zonePull.ProcessMessage(sebAt.AddSeconds(3), entrance);
+        zonePull.Process(new DamageEvent(sebAt.AddSeconds(4), "Sayser", "a bat", 10, "Slash", DamageCategory.Melee, false), boundaryGroup);
+        Check("Zoning during kill grace saves the previous pull with its original end time and ownership",
+            zoned is not null && zoned.StartedAt == sebAt && zoned.EndedAt == sebAt.AddSeconds(1) &&
+            zoned.Targets.SequenceEqual(["a rat"]) &&
+            zoned.Combatants.Single() is { OwnerName: "Sayser", Damage: 60 } &&
+            zonePull.StartedAt == sebAt.AddSeconds(4) && zonePull.Combatants.Single() is { Damage: 10 });
+
         var charmInMultiPull = new EncounterTracker("Sayser");
         var multiGroup = new GroupStateTracker("Sayser");
         charmInMultiPull.Process(new DamageEvent(sebAt, "Sayser", "a rat", 10, "Slash", DamageCategory.Melee, false), multiGroup);
@@ -2660,8 +2695,38 @@ internal static partial class Program
             AppPaths.UserJsonFileNames.Contains("session_info.json") &&
             AppPaths.UserJsonFileNames.Contains("skytracker.json"));
 
-        // Merge helpers via UserDataGuard path: write temp files and invoke restore migrate
-        // by exercising spelltracker merge indirectly through serialize shape.
+        var root = Directory.CreateTempSubdirectory("eqdm-updater-").FullName;
+        try
+        {
+            var live = Directory.CreateDirectory(Path.Combine(root, "EQDM")).FullName;
+            var test = Directory.CreateDirectory(Path.Combine(root, "EQDM_TEST")).FullName;
+            var legacy = Directory.CreateDirectory(Path.Combine(root, "EQDMUpdates", "UserDataBackup")).FullName;
+            var liveRaid = Path.Combine(live, "raid_lockouts.json");
+            var testRaid = Path.Combine(test, "raid_lockouts.json");
+            var legacyRaid = Path.Combine(legacy, "raid_lockouts.json");
+            File.WriteAllText(liveRaid, "[\"live\"]");
+            File.WriteAllText(testRaid, "[\"test\"]");
+            File.WriteAllText(legacyRaid, "[\"unknown install\"]");
+            UserDataGuard.BackupBeforeUpdate(live, root);
+            UserDataGuard.BackupBeforeUpdate(test, root);
+            File.WriteAllText(liveRaid, "[]");
+            UserDataGuard.RestoreAfterUpdateIfNeeded(test, root);
+            Check("Parallel portable installs only consume their own update backups",
+                File.ReadAllText(testRaid) == "[\"test\"]" && File.ReadAllText(liveRaid) == "[]" &&
+                File.Exists(legacyRaid));
+            UserDataGuard.RestoreAfterUpdateIfNeeded(live + Path.DirectorySeparatorChar, root);
+            Check("The original portable install restores and consumes its own backup",
+                File.ReadAllText(liveRaid) == "[\"live\"]");
+            File.WriteAllText(liveRaid, "[\"newer\"]");
+            UserDataGuard.RestoreAfterUpdateIfNeeded(live, root);
+            Check("Unattributed legacy backups do not overwrite newer portable files",
+                File.ReadAllText(liveRaid) == "[\"newer\"]" && File.Exists(legacyRaid));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+
         var opts = new JsonSerializerOptions { WriteIndented = true };
         var a = new
         {

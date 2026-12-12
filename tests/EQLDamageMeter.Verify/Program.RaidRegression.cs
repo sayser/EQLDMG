@@ -24,6 +24,31 @@ internal static partial class Program
         const string juggernautCharmed = "sebilite juggernaut has been charmed.";
         const string boltranWornOff = "Your Boltran's Agacerie spell has worn off of sebilite juggernaut.";
 
+        var bufferedPath = root.File("buffered-clears.json");
+        using (var finishHistory = new ManualResetEventSlim())
+        {
+            var tracker = new RaidTrackerViewModel(bufferedPath, (path, _, character, server, token) =>
+            {
+                if (path == "pending") finishHistory.Wait();
+                token.ThrowIfCancellationRequested();
+                return new RaidLockouts(character, server, inMemory: true);
+            });
+            var oldHistory = tracker.AttachAsync("pending", 0, "Sayser", "Halas", default);
+            tracker.Observe(at, sebilis);
+            tracker.Observe(at.AddSeconds(1), "You have slain Trakanon!");
+            var newHistory = tracker.AttachAsync("pending", 0, "Other", "Halas", default);
+            tracker.Observe(at.AddSeconds(2), "You have slain Lady Vox!");
+            tracker.StopAndFlush();
+            finishHistory.Set();
+            Task.WhenAll(oldHistory, newHistory).GetAwaiter().GetResult();
+            Check("Switching logs drains buffered raids to the old character with any observed difficulty",
+                new RaidLockouts("Sayser", "Halas", bufferedPath).Kills.SingleOrDefault() is
+                    { Name: "Trakanon", Difficulty: 2, ConfirmedInstance: true });
+            Check("Shutdown during replay saves observed clears without inventing their tier",
+                new RaidLockouts("Other", "Halas", bufferedPath).Kills.SingleOrDefault() is
+                    { Name: "Lady Vox", Difficulty: null, ConfirmedInstance: false });
+        }
+
         var group = new GroupStateTracker("Sayser");
         var live = new RaidLockouts("Sayser", "Halas", inMemory: true);
         live.Observe(at, sebilis, group);
@@ -138,6 +163,10 @@ internal static partial class Program
             "You have slain Trakanon!", splitClear: false).GetAwaiter().GetResult();
         VerifyRaidMonitorHandoffAsync(root.File("split-kill.txt"), root.File("split-kill.json"), at, sebilis,
             "You have slain Trakanon!", splitClear: true).GetAwaiter().GetResult();
+        VerifyRotatedLogAsync(root.File("rotation.txt"), at, leavePathMissing: false, partial: false)
+            .GetAwaiter().GetResult();
+        VerifyRotatedLogAsync(root.File("rotation-partial.txt"), at, leavePathMissing: true, partial: true)
+            .GetAwaiter().GetResult();
         VerifyRaidTimerSourceAsync(root.File("timer.txt"), root.File("timer.json")).GetAwaiter().GetResult();
         VerifyRaidEntryZonesAsync(root.File("entry-zones.txt"), root.File("entry-zones.json"), at)
             .GetAwaiter().GetResult();
@@ -286,6 +315,51 @@ internal static partial class Program
         Check($"Split {(splitClear ? "clear" : "entry")} leads to exactly one verified clear",
             kills is [{ Name: "Trakanon", Difficulty: 2, ConfirmedInstance: true }] &&
             kills[0].At == at.AddSeconds(splitClear ? 1 : 2));
+    }
+
+    private static async Task VerifyRotatedLogAsync(string log, DateTime at, bool leavePathMissing, bool partial)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var historical = RaidLogLine(at, "You begin casting Fire.");
+        var split = RaidLogLine(at.AddSeconds(1), "You have entered Old Sebilis.");
+        var first = RaidLogLine(at.AddSeconds(2), "You have slain Trakanon!");
+        var second = RaidLogLine(at.AddSeconds(3), "You have gained experience!");
+        File.WriteAllText(log, historical);
+        File.WriteAllText(log + ".new", historical + historical + (partial ? split[..^1] : ""));
+        // A replaced log may have the same timestamp and be longer than the old one.
+        File.SetCreationTimeUtc(log + ".new", File.GetCreationTimeUtc(log));
+        var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var missing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reopened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var received = new TaskCompletionSource<(string Line, bool ContextOnly)[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observed = new List<(string, bool)>();
+        await using var monitor = new LogFileMonitor(log, await LogFileMonitor.CaptureLiveStartAsync(log, timeout.Token),
+            (line, contextOnly, _) =>
+            {
+                observed.Add((line, contextOnly));
+                if (line == second.TrimEnd('\r', '\n')) received.TrySetResult(observed.ToArray());
+                return Task.CompletedTask;
+            }, healthy =>
+            {
+                if (!healthy) missing.TrySetResult();
+                else if (!ready.TrySetResult()) reopened.TrySetResult();
+                return Task.CompletedTask;
+            });
+        monitor.Start();
+        await ready.Task.WaitAsync(timeout.Token);
+        File.Move(log, log + ".old");
+        if (leavePathMissing) await missing.Task.WaitAsync(timeout.Token);
+        File.Move(log + ".new", log);
+        await reopened.Task.WaitAsync(timeout.Token);
+        File.AppendAllText(log, (partial ? split[^1..] : "") + first + second);
+        var actual = await received.Task.WaitAsync(timeout.Token);
+        var expected = new List<(string, bool)>();
+        if (partial) expected.Add((split.TrimEnd('\r', '\n'), true));
+        expected.Add((first.TrimEnd('\r', '\n'), false));
+        expected.Add((second.TrimEnd('\r', '\n'), false));
+        Check(partial ? "Log replacement after a missing file recovers a partial line as context only"
+                      : "A newline-terminated replacement with the same creation time keeps the first live line",
+            actual.SequenceEqual(expected), string.Join(" / ", actual));
     }
 
     private static async Task VerifyRaidTimerSourceAsync(string log, string store)

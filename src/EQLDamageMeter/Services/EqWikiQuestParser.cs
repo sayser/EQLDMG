@@ -51,6 +51,8 @@ public static partial class EqWikiQuestParser
         "{{PageEra|unknown"
     ];
 
+    internal const string PageNotFound = "That quest page could not be loaded from the wiki.";
+
     public static async Task<(QuestDetails? Details, string? Error)> FetchAsync(string title,
         CancellationToken cancellationToken = default)
     {
@@ -69,9 +71,10 @@ public static partial class EqWikiQuestParser
             await using var stream = await Http.GetStreamAsync(url, cancellationToken);
             var payload = await JsonSerializer.DeserializeAsync<ParseResponse>(stream,
                 cancellationToken: cancellationToken);
+            if (payload?.Error?.Code == "missingtitle") return (null, PageNotFound);
             var wikitext = payload?.Parse?.Wikitext?.Text;
             if (string.IsNullOrWhiteSpace(wikitext))
-                return (null, "That quest page could not be loaded from the wiki.");
+                return (null, "The wiki did not return quest content.");
             wikitext = StripInactiveMarkup(wikitext);
             if (string.IsNullOrWhiteSpace(wikitext))
                 return (null, "That quest page has no active content.");
@@ -373,7 +376,7 @@ public static partial class EqWikiQuestParser
 
     public static string StripInactiveMarkup(string text)
     {
-        text = HtmlCommentRegex().Replace(text, string.Empty);
+        text = InactiveBlockRegex().Replace(text, string.Empty);
         if (!StruckTagRegex().IsMatch(text)) return text;
         var result = new StringBuilder(text.Length);
         var depth = 0;
@@ -516,8 +519,9 @@ public static partial class EqWikiQuestParser
     [GeneratedRegex(@"<[^>]+>", RegexOptions.CultureInvariant)]
     private static partial Regex HtmlTagRegex();
 
-    [GeneratedRegex(@"<!--.*?(?:-->|\z)", RegexOptions.CultureInvariant | RegexOptions.Singleline)]
-    private static partial Regex HtmlCommentRegex();
+    [GeneratedRegex(@"<!--.*?(?:-->|\z)|<nowiki(?:\s[^>]*?)?(?:/\s*>|>.*?(?:</nowiki\s*>|\z))",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Singleline)]
+    private static partial Regex InactiveBlockRegex();
 
     [GeneratedRegex(@"<(?<close>/)?(?:s|strike|del)(?=[\s/>])[^>]*>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex StruckTagRegex();
@@ -603,6 +607,15 @@ public static partial class EqWikiQuestParser
     {
         [JsonPropertyName("parse")]
         public ParseBlock? Parse { get; set; }
+
+        [JsonPropertyName("error")]
+        public ApiError? Error { get; set; }
+    }
+
+    private sealed class ApiError
+    {
+        [JsonPropertyName("code")]
+        public string? Code { get; set; }
     }
 
     private sealed class ParseBlock

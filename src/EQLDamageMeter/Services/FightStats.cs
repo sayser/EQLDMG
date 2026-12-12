@@ -30,6 +30,14 @@ public static class FightStats
         return $"Avg of {label}: {sum / take:N0} DPS";
     }
 
+    internal static long GetCharacterDamage(IEnumerable<CombatantAggregate> combatants,
+        string characterName, bool combinePetDamage, Func<CombatantAggregate, string?>? resolveLiveOwner = null) =>
+        combatants.Where(actor =>
+            string.Equals(actor.Name, characterName, StringComparison.OrdinalIgnoreCase) ||
+            (combinePetDamage && string.Equals(resolveLiveOwner is null ? actor.OwnerName : resolveLiveOwner(actor),
+                characterName, StringComparison.OrdinalIgnoreCase)))
+            .Sum(actor => actor.Damage);
+
     public static CombatantAggregate[] CombinePetAggregates(CombatantAggregate[] combatants)
     {
         if (!combatants.Any(item => !string.IsNullOrWhiteSpace(item.OwnerName))) return combatants;

@@ -1,4 +1,6 @@
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace EQLDamageMeter.Services;
 
@@ -12,21 +14,26 @@ public static class UserDataGuard
 {
     public static readonly string[] ProtectedFileNames = AppPaths.UserJsonFileNames;
 
-    private static string AppDirectory => AppPaths.AppDirectory;
+    private static string GetBackupDirectory(string appDirectory, string tempRoot)
+    {
+        var path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appDirectory)).ToUpperInvariant();
+        var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(path)));
+        return Path.Combine(tempRoot, "EQDMUpdates", "UserDataBackup", key);
+    }
 
-    private static string BackupDirectory =>
-        Path.Combine(Path.GetTempPath(), "EQDMUpdates", "UserDataBackup");
+    public static void BackupBeforeUpdate() => BackupBeforeUpdate(AppPaths.AppDirectory, Path.GetTempPath());
 
-    public static void BackupBeforeUpdate()
+    internal static void BackupBeforeUpdate(string appDirectory, string tempRoot)
     {
         try
         {
-            Directory.CreateDirectory(BackupDirectory);
+            var backupDirectory = GetBackupDirectory(appDirectory, tempRoot);
+            Directory.CreateDirectory(backupDirectory);
             foreach (var fileName in ProtectedFileNames)
             {
-                var source = Path.Combine(AppDirectory, fileName);
+                var source = Path.Combine(appDirectory, fileName);
                 if (!File.Exists(source)) continue;
-                File.Copy(source, Path.Combine(BackupDirectory, fileName), overwrite: true);
+                File.Copy(source, Path.Combine(backupDirectory, fileName), overwrite: true);
             }
         }
         catch (IOException)
@@ -38,14 +45,20 @@ public static class UserDataGuard
         }
     }
 
-    public static void RestoreAfterUpdateIfNeeded()
+    public static void RestoreAfterUpdateIfNeeded() =>
+        RestoreAfterUpdateIfNeeded(AppPaths.AppDirectory, Path.GetTempPath());
+
+    internal static void RestoreAfterUpdateIfNeeded(string appDirectory, string tempRoot)
     {
         try
         {
-            if (Directory.Exists(BackupDirectory))
+            // Legacy shared backups don't record their origin. Leave them intact;
+            // restoring one into an arbitrary portable installation risks data loss.
+            var backupDirectory = GetBackupDirectory(appDirectory, tempRoot);
+            if (Directory.Exists(backupDirectory))
             {
                 var backups = ProtectedFileNames
-                    .Select(fileName => Path.Combine(BackupDirectory, fileName))
+                    .Select(fileName => Path.Combine(backupDirectory, fileName))
                     .Where(File.Exists)
                     .ToArray();
 
@@ -58,7 +71,7 @@ public static class UserDataGuard
                     // may have extracted (including empty/default JSON).
                     foreach (var backup in backups)
                     {
-                        var destination = Path.Combine(AppDirectory, Path.GetFileName(backup));
+                        var destination = Path.Combine(appDirectory, Path.GetFileName(backup));
                         File.Copy(backup, destination, overwrite: true);
                     }
 
@@ -68,15 +81,15 @@ public static class UserDataGuard
 
                 try
                 {
-                    if (!Directory.EnumerateFileSystemEntries(BackupDirectory).Any())
-                        Directory.Delete(BackupDirectory);
+                    if (!Directory.EnumerateFileSystemEntries(backupDirectory).Any())
+                        Directory.Delete(backupDirectory);
                 }
                 catch (IOException)
                 {
                 }
             }
 
-            MigrateFromSingleFileExtractIfNeeded();
+            MigrateFromSingleFileExtractIfNeeded(appDirectory, tempRoot);
         }
         catch (IOException)
         {
@@ -93,9 +106,9 @@ public static class UserDataGuard
     /// Do not merge into an existing spelltracker.json — that re-added deleted rules
     /// (e.g. Sha's Legacy) from stale extract copies on every launch.
     /// </summary>
-    private static void MigrateFromSingleFileExtractIfNeeded()
+    private static void MigrateFromSingleFileExtractIfNeeded(string appDirectory, string tempRoot)
     {
-        var extractRoot = Path.Combine(Path.GetTempPath(), ".net", "EQLDamageMeter");
+        var extractRoot = Path.Combine(tempRoot, ".net", "EQLDamageMeter");
         if (!Directory.Exists(extractRoot)) return;
 
         var extractDirs = new DirectoryInfo(extractRoot).GetDirectories()
@@ -105,7 +118,9 @@ public static class UserDataGuard
 
         foreach (var fileName in ProtectedFileNames)
         {
-            var destination = Path.Combine(AppDirectory, fileName);
+            // These stores were introduced after portable paths had already been fixed.
+            if (fileName is "raid_lockouts.json" or "quest_item_index.json") continue;
+            var destination = Path.Combine(appDirectory, fileName);
             if (File.Exists(destination) && new FileInfo(destination).Length > 0)
                 continue;
 

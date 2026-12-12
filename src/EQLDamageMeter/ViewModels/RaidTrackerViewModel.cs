@@ -31,15 +31,22 @@ public sealed class RaidGroupRow(RaidArea area) : ObservableObject
 public sealed class RaidTrackerViewModel : ObservableObject
 {
     private readonly string? _storePath;
+    private readonly Func<string, long, string, string, CancellationToken, RaidLockouts> _readHistory;
     private RaidLockouts? _tracker;
     private CancellationTokenSource? _historyCancellation;
     private List<RaidLockouts.Observation>? _liveDuringReplay;
     private bool _historyUnavailable;
     private string _summary = "Attach a character log to track raid clears.";
 
-    public RaidTrackerViewModel(string? storePath = null)
+    public RaidTrackerViewModel(string? storePath = null) : this(storePath, RaidLockouts.ReadHistory)
+    {
+    }
+
+    internal RaidTrackerViewModel(string? storePath,
+        Func<string, long, string, string, CancellationToken, RaidLockouts> readHistory)
     {
         _storePath = storePath;
+        _readHistory = readHistory;
         Groups = RaidCatalog.Areas.Select(area => new RaidGroupRow(area)).ToArray();
         foreach (var group in Groups)
             group.PropertyChanged += OnGroupPropertyChanged;
@@ -67,10 +74,9 @@ public sealed class RaidTrackerViewModel : ObservableObject
 
     public async Task AttachAsync(string path, long end, string character, string server, CancellationToken token)
     {
-        _historyCancellation?.Cancel();
+        StopAndFlush();
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
         _historyCancellation = cancellation;
-        Flush();
         var tracker = new RaidLockouts(character, server, _storePath);
         _tracker = tracker;
         var live = new List<RaidLockouts.Observation>();
@@ -82,7 +88,7 @@ public sealed class RaidTrackerViewModel : ObservableObject
             RaidLockouts? replay = null;
             try
             {
-                replay = await Task.Run(() => RaidLockouts.ReadHistory(path, end, character, server, cancellation.Token),
+                replay = await Task.Run(() => _readHistory(path, end, character, server, cancellation.Token),
                     cancellation.Token);
             }
             catch (IOException) { }
@@ -93,8 +99,7 @@ public sealed class RaidTrackerViewModel : ObservableObject
             if (replay is not null) tracker.MergeReplay(replay);
             // The UI can consume other live features during replay. Apply only the
             // small stream of raid events, in order, over the restored boundary state.
-            foreach (var observation in live) tracker.Observe(observation);
-            _liveDuringReplay = null;
+            DrainLiveObservations(tracker);
             Flush();
             Refresh(DateTimeOffset.Now);
         }
@@ -102,7 +107,13 @@ public sealed class RaidTrackerViewModel : ObservableObject
         finally
         {
             if (ReferenceEquals(_historyCancellation, cancellation)) _historyCancellation = null;
-            if (ReferenceEquals(_liveDuringReplay, live)) _liveDuringReplay = null;
+            if (ReferenceEquals(_liveDuringReplay, live))
+            {
+                _historyUnavailable = true;
+                DrainLiveObservations(tracker);
+                tracker.Flush();
+                Refresh(DateTimeOffset.Now);
+            }
         }
     }
 
@@ -125,6 +136,21 @@ public sealed class RaidTrackerViewModel : ObservableObject
     }
 
     public void Flush() => _tracker?.Flush();
+
+    public void StopAndFlush()
+    {
+        _historyCancellation?.Cancel();
+        if (_tracker is not { } tracker) return;
+        DrainLiveObservations(tracker);
+        tracker.Flush();
+    }
+
+    private void DrainLiveObservations(RaidLockouts tracker)
+    {
+        if (_liveDuringReplay is not { } live) return;
+        _liveDuringReplay = null;
+        foreach (var observation in live) tracker.Observe(observation);
+    }
 
     public void Refresh(DateTimeOffset now)
     {

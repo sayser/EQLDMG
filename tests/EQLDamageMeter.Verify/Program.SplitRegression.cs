@@ -146,6 +146,25 @@ internal static partial class Program
         Check("Overlay history shows the saved pet damage, not the current pet damage",
             OverlayRows(archivedOwner).Single(row => row.IsPet).Damage == 10);
 
+        var petOnlySnapshot = new EncounterSnapshot(start, start.AddSeconds(5),
+        [
+            new CombatantAggregate(pet) { OwnerName = "sayser", Damage = 100 },
+            new CombatantAggregate("Alice's pet") { OwnerName = ally, Damage = 500 }
+        ], [rat]);
+        var petOnlyCard = EncounterHistoryViewModel.CreateArchived(petOnlySnapshot, "GROUP", owner, combinePetDamage: true);
+        var mixedCard = EncounterHistoryViewModel.CreateArchived(snapshot, "GROUP", owner);
+        Check("A combined archived card includes a player's pet even if the player dealt no damage",
+            petOnlyCard is { Damage: 100, Dps: 20 } && mixedCard.Damage == 370);
+        petOnlyCard.UpdateArchivedDamage(false);
+        mixedCard.UpdateArchivedDamage(true);
+        Check("Changing the pet setting recalculates past DPS from frozen per-owner totals",
+            petOnlyCard is { Damage: 0, Dps: 0 } && mixedCard.Damage == 445);
+        petOnlyCard.UpdateArchivedDamage(true);
+        Check("Recent average can include pet-only archived DPS and excludes other players' pets",
+            FightStats.FormatRecentAverage([petOnlyCard.Dps, mixedCard.Dps]) ==
+            $"Avg of last 2: {(20 + 445d / 13) / 2:N0} DPS" &&
+            petOnlySnapshot.Combatants.Select(row => row.Damage).SequenceEqual([100L, 500L]));
+
         var multiplePets = FightStats.CombinePetAggregates(
         [
             new CombatantAggregate(owner),

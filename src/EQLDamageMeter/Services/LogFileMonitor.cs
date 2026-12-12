@@ -1,6 +1,7 @@
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace EQLDamageMeter.Services;
 
@@ -35,7 +36,11 @@ public sealed class LogFileMonitor : IAsyncDisposable
     {
         await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
             FileShare.ReadWrite | FileShare.Delete, 1, FileOptions.Asynchronous | FileOptions.RandomAccess);
+        return await CaptureLiveStartAsync(stream, cancellationToken);
+    }
 
+    private static async Task<LogMonitorStart> CaptureLiveStartAsync(FileStream stream, CancellationToken cancellationToken)
+    {
         var endPosition = stream.Length;
         if (endPosition == 0) return new LogMonitorStart(0);
 
@@ -78,7 +83,7 @@ public sealed class LogFileMonitor : IAsyncDisposable
         var discardInitialPartialLine = _start.DiscardInitialPartialLine;
         var startsWithPartialLine = _start.StartsWithPartialLine;
         FileStream? stream = null;
-        DateTime? openedCreationUtc = null;
+        FileIdentity? previousIdentity = null;
         var nextIdentityCheckUtc = DateTime.UtcNow;
 
         try
@@ -92,7 +97,17 @@ public sealed class LogFileMonitor : IAsyncDisposable
                         stream = new FileStream(_path, FileMode.Open, FileAccess.Read,
                             FileShare.ReadWrite | FileShare.Delete, buffer.Length,
                             FileOptions.Asynchronous | FileOptions.SequentialScan);
-                        openedCreationUtc = File.GetCreationTimeUtc(_path);
+                        var identity = ReadIdentity(stream.SafeFileHandle);
+                        if (previousIdentity is { } previous && identity != previous)
+                        {
+                            var start = await CaptureLiveStartAsync(stream, cancellationToken);
+                            position = start.ResumePosition;
+                            discardInitialPartialLine = start.DiscardInitialPartialLine;
+                            startsWithPartialLine = start.StartsWithPartialLine;
+                            pending.Clear();
+                            discardOversizedLine = false;
+                        }
+                        previousIdentity = identity;
                     }
 
                     // Delete+recreate at the same path leaves the old handle open on Windows.
@@ -100,15 +115,12 @@ public sealed class LogFileMonitor : IAsyncDisposable
                     if (DateTime.UtcNow >= nextIdentityCheckUtc)
                     {
                         nextIdentityCheckUtc = DateTime.UtcNow.AddSeconds(2);
-                        var creationUtc = File.GetCreationTimeUtc(_path);
-                        if (openedCreationUtc is { } opened && creationUtc != opened)
+                        using var current = File.OpenHandle(_path, FileMode.Open, FileAccess.Read,
+                            FileShare.ReadWrite | FileShare.Delete);
+                        if (ReadIdentity(current) != previousIdentity)
                         {
                             stream = await DisposeStreamAsync(stream);
-                            position = new FileInfo(_path).Length;
-                            pending.Clear();
-                            discardOversizedLine = false;
-                            discardInitialPartialLine = position > 0;
-                            startsWithPartialLine = false;
+                            await ReportHealthAsync(false);
                             continue;
                         }
                     }
@@ -211,6 +223,27 @@ public sealed class LogFileMonitor : IAsyncDisposable
         await stream.DisposeAsync();
         return null;
     }
+
+    // A replacement may inherit the creation timestamp of the old log.
+    private readonly record struct FileIdentity(uint Volume, uint IndexHigh, uint IndexLow, DateTime FallbackCreatedAt);
+
+    private static FileIdentity ReadIdentity(SafeFileHandle handle) =>
+        OperatingSystem.IsWindows() && GetFileInformationByHandle(handle, out var info) &&
+        (info.FileIndexHigh != 0 || info.FileIndexLow != 0)
+            ? new FileIdentity(info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow, default)
+            : new FileIdentity(0, 0, 0, File.GetCreationTimeUtc(handle));
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileHandleInfo
+    {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime, LastAccessTime, LastWriteTime;
+        public uint VolumeSerialNumber, FileSizeHigh, FileSizeLow, NumberOfLinks, FileIndexHigh, FileIndexLow;
+    }
+
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileHandleInfo info);
 
     private async Task ReportHealthAsync(bool isHealthy)
     {

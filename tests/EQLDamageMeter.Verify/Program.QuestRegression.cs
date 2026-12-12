@@ -133,17 +133,19 @@ internal static partial class Program
         {
             Version = EqWikiQuestCatalog.CacheVersion,
             FetchedAtUtc = DateTime.UtcNow,
-            Titles = ["Cabilis Pale Ale (Cabilis)", "Cabilis Pale Ale (Firiona Vie)"]
+            Titles = ["Cabilis Pale Ale (Cabilis)", "Cabilis Pale Ale (Firiona Vie)", "Champion's Test (Old)"]
         }));
         var catalog = new EqWikiQuestCatalog(catalogPath);
         catalog.LoadCached();
         var stale = new TaskCompletionSource<(QuestDetails?, string?)>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var requests = 0;
+        var requests = new List<string>();
         var staleToken = CancellationToken.None;
-        var loadResponse = (Details: (QuestDetails?)null, Error: (string?)"Wiki request failed.");
+        var loadResponse = (Details: (QuestDetails?)null, Error: (string?)EqWikiQuestParser.PageNotFound);
         var tracker = new QuestTrackerViewModel(catalog, (title, token) =>
         {
-            requests++;
+            requests.Add(title);
+            if (title == "Champio")
+                return Task.FromResult<(QuestDetails?, string?)>((null, EqWikiQuestParser.PageNotFound));
             if (title != "Canceled Quest") return Task.FromResult(loadResponse);
             staleToken = token;
             return stale.Task;
@@ -152,10 +154,33 @@ internal static partial class Program
         tracker.AmbiguousSearchSubmitted += (_, _) => ambiguous = true;
         tracker.SearchText = "Cabilis Pale Ale";
         await tracker.LoadSelectedSearchAsync();
-        Check("Ambiguous submit asks the search control to keep the choices visible without a request",
-            ambiguous && requests == 0 && tracker.FindMatches(tracker.SearchText).Count == 2);
+        Check("Ambiguous submit checks the full title before opening cached suggestions",
+            ambiguous && requests.SequenceEqual(["Cabilis Pale Ale"]) && tracker.FindMatches(tracker.SearchText).Count == 2);
+
+        ambiguous = false;
+        requests.Clear();
+        loadResponse = (new QuestDetails { Title = "Cabilis Pale Ale" }, null);
+        await tracker.LoadSelectedSearchAsync();
+        Check("An uncached exact page wins over several cached partial matches",
+            !ambiguous && requests.SequenceEqual(["Cabilis Pale Ale"]) && tracker.SelectedQuest?.Title == "Cabilis Pale Ale");
+
+        requests.Clear();
+        tracker.SearchText = "Champion's Test";
+        loadResponse = (new QuestDetails { Title = "Champion's Test" }, null);
+        await tracker.LoadSelectedSearchAsync();
+        Check("An uncached exact page wins over one cached partial match",
+            requests.SequenceEqual(["Champion's Test"]) && tracker.SelectedQuest?.Title == "Champion's Test");
+
+        requests.Clear();
+        tracker.SearchText = "Champio";
+        loadResponse = (new QuestDetails { Title = "Champion's Test (Old)" }, null);
+        await tracker.LoadSelectedSearchAsync();
+        Check("A confirmed missing page can still fall back to its sole cached suggestion",
+            requests.SequenceEqual(["Champio", "Champion's Test (Old)"]) &&
+            tracker.SelectedQuest?.Title == "Champion's Test (Old)");
 
         tracker.SearchText = "Crusader's Tests";
+        loadResponse = (null, "Wiki request failed.");
         await tracker.LoadSelectedSearchAsync();
         Check("A failed quest load never replaces learned associations",
             index.QuestTitlesFor("Droga Jail Key").Contains("Crusader's Tests"));
@@ -188,6 +213,36 @@ internal static partial class Program
         unreadableIndex.ReplaceQuestItems("Learned Offline", ["Fixture"]);
         Check("An unreadable index can still learn new associations in memory",
             unreadableIndex.QuestTitlesFor("Fixture").SequenceEqual(["Learned Offline"]));
+
+        var shared = Path.Combine(root, "shared-index.json");
+        var writerA = new QuestItemIndex(shared);
+        var writerB = new QuestItemIndex(shared);
+        _ = writerA.QuestTitlesFor("Shared Prize");
+        _ = writerB.QuestTitlesFor("Shared Prize");
+        writerA.ReplaceQuestItems("First Quest", ["Shared Prize"]);
+        writerB.ReplaceQuestItems("Second Quest", ["Shared Prize"]);
+        Check("Independent index instances merge their latest on-disk quest changes",
+            new QuestItemIndex(shared).QuestTitlesFor("Shared Prize").SequenceEqual(["First Quest", "Second Quest"]));
+        writerA.ReplaceQuestItems("First Quest", []);
+        Check("Replacing a quest list does not erase another writer's associations",
+            new QuestItemIndex(shared).QuestTitlesFor("Shared Prize").SequenceEqual(["Second Quest"]));
+
+        var itemPage = """
+            {{Item
+            |usedin = <!-- [[Old Quest]] -->
+            |quest = [[Active Quest]]
+            }}
+            <!-- == Related Quests ==
+            * [[Deleted Quest]]
+            -->
+            == Related Quests ==
+            * [[Live Walkthrough]] <nowiki>[[Example Quest]]</nowiki>
+            """;
+        HashSet<string> quests = [], confirmed = [], recipes = [];
+        EqWikiItemUses.CollectPageUses(itemPage, quests, confirmed, recipes);
+        Check("Only active item-page assertions become quest flags",
+            confirmed.SetEquals(["Active Quest", "Live Walkthrough"]) && quests.SetEquals(confirmed) &&
+            EqWikiItemUses.ParseExplicitQuestLinks(itemPage).SequenceEqual(["Active Quest"]));
     }
 
     private sealed class QuestCatalogFixtureHandler : HttpMessageHandler

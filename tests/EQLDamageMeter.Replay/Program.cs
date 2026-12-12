@@ -186,23 +186,14 @@ internal static class Program
             // Simulate the refresh timer closing out an idle encounter before the
             // next line lands, which is what FinalizeIfInactive does live.
             encounter.FinalizeIfInactive(parsed.Timestamp);
-            ArchiveIfComplete(run, encounter, archivedStarts, parsed.Timestamp);
+            ArchiveIfComplete(run, encounter, group, archivedStarts, parsed.Timestamp);
 
             var priorStart = encounter.StartedAt;
-            var eventTimestamp = parsed.Damage?.Timestamp ?? parsed.Outcome?.Timestamp;
-            var mayStartNewEncounter = priorStart.HasValue && eventTimestamp.HasValue &&
-                (encounter.IsFinalized ||
-                 (encounter.CompletionCandidateAt.HasValue &&
-                  eventTimestamp.Value - encounter.CompletionCandidateAt.Value >= encounter.KillCompletionGrace) ||
-                 (encounter.LastDamageAt.HasValue &&
-                  eventTimestamp.Value - encounter.LastDamageAt.Value > encounter.EncounterTimeout));
-            EncounterSnapshot? priorSnapshot = null;
-            if (mayStartNewEncounter && !archivedStarts.Contains(priorStart!.Value))
-            {
-                run.SnapshotClones++;
-                priorSnapshot = encounter.CreateSnapshot(
-                    encounter.CompletionCandidateAt ?? encounter.LastDamageAt ?? parsed.Timestamp);
-            }
+            // The timer above already saved any encounter ready to end. Capture an
+            // unfinished pull before a zone entrance can reset it.
+            var priorSnapshot = priorStart is { } started && !archivedStarts.Contains(started)
+                ? encounter.CreateSnapshotBeforeZoneChange(parsed.Timestamp, parsed.Message, group)
+                : null;
 
             if (parsed.Damage is { } inspected &&
                 (inspected.Source.Equals(player, StringComparison.OrdinalIgnoreCase) ||
@@ -257,7 +248,7 @@ internal static class Program
         if (encounter.LastDamageAt is { } last)
         {
             encounter.FinalizeIfInactive(last + TimeSpan.FromMinutes(1));
-            ArchiveIfComplete(run, encounter, archivedStarts, last + TimeSpan.FromMinutes(1));
+            ArchiveIfComplete(run, encounter, group, archivedStarts, last + TimeSpan.FromMinutes(1));
         }
         pipelineWatch.Stop();
 
@@ -269,17 +260,18 @@ internal static class Program
         return run;
     }
 
-    private static void ArchiveIfComplete(ReplayRun run, EncounterTracker encounter,
+    private static void ArchiveIfComplete(ReplayRun run, EncounterTracker encounter, GroupStateTracker group,
         HashSet<DateTime> archivedStarts, DateTime now)
     {
         if (!encounter.IsFinalized || encounter.StartedAt is not { } startedAt ||
             archivedStarts.Contains(startedAt)) return;
-        if (encounter.CreateSnapshot(now) is { } snapshot) Record(run, archivedStarts, snapshot);
+        if (encounter.CreateSnapshot(now, group) is { } snapshot) Record(run, archivedStarts, snapshot);
     }
 
     private static void Record(ReplayRun run, HashSet<DateTime> archivedStarts, EncounterSnapshot snapshot)
     {
         if (!archivedStarts.Add(snapshot.StartedAt)) return;
+        run.SnapshotClones++;
         run.Encounters.Add(snapshot);
     }
 
