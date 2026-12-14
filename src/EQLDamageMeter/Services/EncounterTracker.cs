@@ -591,6 +591,10 @@ public sealed class EncounterTracker(string localPlayerName)
         if (defeatedTarget is null || !_hostileTargets.Contains(defeatedTarget)) return;
         _activeHostileTargets.Remove(defeatedTarget);
         _mezHeldUntil.Remove(defeatedTarget);
+        // NPC summons logged as "<owner> pet" can vanish without a death line.
+        // Retire that exact name from the active set only. Keep its recorded stats,
+        // and let any further attacks (including a surviving same-named pet) reengage.
+        _activeHostileTargets.Remove($"{defeatedTarget} pet");
         // Enemy names are not unique in the log. Two living enemies can share the
         // same name, so a kill message cannot safely prove that combat has ended.
         // Give another same-named target a short window to produce combat before

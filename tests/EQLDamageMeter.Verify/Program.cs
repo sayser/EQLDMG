@@ -40,6 +40,7 @@ internal static partial class Program
             RunSection("SpellName", RunSpellNameTests);
             RunSection("LogParser", RunLogParserTests);
             RunSection("GroupEncounter", RunGroupAndEncounterTests);
+            RunSection("Encounter completion", RunEncounterCompletionTests);
             RunSection("BuffTracker", RunBuffTrackerTests);
             RunSection("SpellCatalog", RunSpellCatalogBardSongTests);
             RunSection("Spell icons", RunSpellIconTests);
@@ -53,6 +54,7 @@ internal static partial class Program
             RunSection("Per-enemy breakdown", RunSplitRegressionTests);
             RunSection("Raid Tracker", RunRaidTrackerTests);
             RunSection("Raid regressions", RunRaidRegressionTests);
+            RunSection("Reincarnation", RunReincarnationTests);
             RunSection("Quest regressions", RunQuestRegressionTests);
             RunSection("Upgrade regressions", RunUpgradeRegressionTests);
             RunSection("Mote/Fragment alerts", RunPotentialDropTests);

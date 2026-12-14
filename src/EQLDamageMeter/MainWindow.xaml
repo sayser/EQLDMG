@@ -687,7 +687,7 @@
                                 <ColumnDefinition Width="Auto" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                            <WrapPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
                                 <RadioButton x:Name="DpsParserButton" Content="DPS Parser" Tag="⚔"
                                              GroupName="PrimaryModule" IsChecked="True"
                                              Style="{StaticResource PrimaryModuleNavButton}" />
@@ -706,10 +706,13 @@
                                 <RadioButton x:Name="RaidTrackerButton" Content="Raid Tracker" Tag="▤"
                                              GroupName="PrimaryModule"
                                              Style="{StaticResource PrimaryModuleNavButton}" MinWidth="112" />
+                                <RadioButton x:Name="ReincarnationButton" Content="Reincarnation" Tag="⟳"
+                                             GroupName="PrimaryModule"
+                                             Style="{StaticResource PrimaryModuleNavButton}" MinWidth="130" />
                                 <RadioButton x:Name="ItemsButton" Content="Items" Tag="◈"
                                              GroupName="PrimaryModule"
                                              Style="{StaticResource PrimaryModuleNavButton}" MinWidth="88" />
-                            </StackPanel>
+                            </WrapPanel>
 
                             <Border Grid.Column="1" Width="1" Background="#2FD8C7" Opacity="0.55"
                                     Margin="10,8" VerticalAlignment="Stretch" />
@@ -2760,6 +2763,9 @@
             <controls:RaidTrackerPanel Grid.Row="2" Grid.RowSpan="3"
                   Visibility="{Binding IsChecked, ElementName=RaidTrackerButton, Converter={StaticResource BooleanToVisibility}}"
                   DataContext="{Binding RaidTracker}" />
+            <controls:ReincarnationPanel Grid.Row="2" Grid.RowSpan="3"
+                  Visibility="{Binding IsChecked, ElementName=ReincarnationButton, Converter={StaticResource BooleanToVisibility}}"
+                  DataContext="{Binding Reincarnation}" />
             <!-- Items wiki lookup -->
             <Grid Grid.Row="2" Grid.RowSpan="3"
                   Visibility="{Binding IsChecked, ElementName=ItemsButton, Converter={StaticResource BooleanToVisibility}}">

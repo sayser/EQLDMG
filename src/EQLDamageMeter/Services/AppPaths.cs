@@ -21,7 +21,8 @@ public static class AppPaths
         "quest_catalog.json",
         "skytracker.json",
         "quest_item_index.json",
-        "raid_lockouts.json"
+        "raid_lockouts.json",
+        "reincarnation.json"
     ];
 
     public static string AppDirectory { get; } = ResolveAppDirectory();

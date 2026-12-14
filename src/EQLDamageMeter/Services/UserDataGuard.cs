@@ -119,7 +119,7 @@ public static class UserDataGuard
         foreach (var fileName in ProtectedFileNames)
         {
             // These stores were introduced after portable paths had already been fixed.
-            if (fileName is "raid_lockouts.json" or "quest_item_index.json") continue;
+            if (fileName is "raid_lockouts.json" or "quest_item_index.json" or "reincarnation.json") continue;
             var destination = Path.Combine(appDirectory, fileName);
             if (File.Exists(destination) && new FileInfo(destination).Length > 0)
                 continue;

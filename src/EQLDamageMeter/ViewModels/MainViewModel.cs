@@ -156,6 +156,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     public QuestTrackerViewModel QuestTracker { get; } = new();
     public SkyTrackerViewModel SkyTracker { get; } = new();
     public RaidTrackerViewModel RaidTracker { get; } = new();
+    public ReincarnationViewModel Reincarnation { get; } = new();
     public ObservableCollection<FightTargetOption> FightTargets { get; } = [FightTargetOption.WholePull];
     public ObservableCollection<RecastBarViewModel> RecastBars { get; } = [];
     public ItemsViewModel Items { get; } = new();
@@ -716,6 +717,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
 
         await StopMonitorAsync();
+        Reincarnation.StopAndFlush();
         Interlocked.Increment(ref _parseGeneration);
         ClearParsedLines();
         _activeLogPath = path;
@@ -794,6 +796,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
                 ParseAndQueueAsync(line, parser, monitorGeneration, boundaryContextOnly, cancellation),
             isHealthy => ReportMonitorHealthAsync(monitorGeneration, isHealthy));
         _ = RaidTracker.AttachAsync(path, liveStart.ResumePosition, identity.Character, identity.Server, cancellationToken);
+        _ = Reincarnation.AttachAsync(path, liveStart.ResumePosition, identity, cancellationToken);
         _monitor.Start();
         _ = SkyTracker.ScanCharacterLogAsync(path, liveStart.ResumePosition, cancellationToken);
         return true;
@@ -908,6 +911,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         // The line started before live monitoring, but neither reader owned it
         // until its newline arrived. Recover raid/group context without live effects.
         RaidTracker.Observe(parsed.Timestamp, parsed.Message, _group);
+        Reincarnation.Observe(parsed.Timestamp, parsed.Message);
         if (_group is not { } group) return;
         group.Process(parsed.Message, parsed.Timestamp);
         if (parsed.Healing is not null) group.ObserveHealing(parsed.Healing);
@@ -986,6 +990,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         QuestTracker.ObserveLootMessage(parsed.Message);
         SkyTracker.ObserveLootMessage(parsed.Message);
         RaidTracker.Observe(parsed.Timestamp, parsed.Message, _group);
+        Reincarnation.Observe(parsed.Timestamp, parsed.Message);
         _potentialDropAlerts.Observe(parsed.Message);
         _recast.Observe(parsed.Timestamp, parsed.Message, _recastTable);
         NoteCharacterLevelFromMessage(parsed.Message);
@@ -1882,6 +1887,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _disposed = true;
         _refreshTimer.Stop();
         RaidTracker.StopAndFlush();
+        Reincarnation.StopAndFlush();
         Interlocked.Increment(ref _parseGeneration);
         ClearParsedLines();
         EndPlaySession();

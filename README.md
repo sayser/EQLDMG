@@ -14,7 +14,7 @@ LIVE ENCOUNTER TRACKING
 
 - Monitors the newest eqlog_*.txt character log in real time.
 - Identifies the character and server from the log filename.
-- Separates encounters after a kill or 10 seconds of combat inactivity.
+- Ends an encounter five seconds after the last active enemy is cleared, or after 60 seconds of combat inactivity. A mesmerized enemy can keep the pull open longer.
 - Displays encounter duration, total character damage, encounter DPS, and rolling current DPS.
 - Uses a 10-second rolling window for Current DPS.
 - Keeps the 100 most recent completed encounters in Encounter History, with an average of the last ten.
@@ -94,6 +94,15 @@ PLANE OF SKY
 - List all needed items shows remaining Sky quest parts grouped by island and boss. Click the button again after looting or completing a quest to refresh.
 - Loot rows name the Plane of Sky quest that uses a drop. The mob loot table also lists other quests and recipes from the wiki.
 - Currency-tab Wind Runes still follow the log, because that tab is not in the inventory dump.
+
+
+REINCARNATION
+
+- The Reincarnation tab shows the recorded AA rank and the total passive benefit at ranks I, II, and III for each of the 16 classes and 16 playable races. Progress is saved by character and server in `reincarnation.json` beside the executable.
+- EQDM scans the selected log's history and watches for local AA gain or upgrade messages naming a reincarnation AA. It does not infer a reincarnation from chat, a token drop, or a level change. If a rank was never logged, use the in-game Alternate Advancement window and select the displayed rank on the matching row. **Auto** clears the manual entry; it does not erase log evidence.
+- With Kunark, reincarnation requires a level-55 loadout with three classes, its race at the cap, and a token. The Loadout window resets all four to level 1; other loadouts that share those classes or race can also drop in level.
+- Each class or race gets stronger passive bonuses through AA rank III. Classes also unlock a shared-cooldown activated ability at III. Completionist rewards exist for class and race progress. Reincarnating past III can still raise the seven primary attribute soft caps but does not award rank IV; EQDM does not use AA rank to calculate lifetime reincarnations, stat caps, or the releveling XP penalty.
+- The [November 10 notes](https://www.everquestlegends.com/patch-notes/eql-update-notes-11-10-2026) describe the reset and AA rules. The [November 17 notes](https://www.everquestlegends.com/patch-notes/eql-update-notes-11-17-2026) cover the Void-Touched token (third eligible weekly task, then speak to a Voidling) and the Dungeon Crawler token (five eligible crawls; moved to Kunark at launch). The [wiki AA reference](https://eqlwiki.com/Alternate_Advancement#Special_AAs) lists the bonuses. The [community mechanics guide](https://siorthoir.com/knowledge/mechanics/reincarnation.md) documents token routes, stat-cap growth, and XP testing; its estimates are not treated as tracker inputs.
 
 
 GETTING STARTED
