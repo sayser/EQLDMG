@@ -224,10 +224,11 @@ public sealed class GroupStateTracker(string localPlayerName)
         var changed = false;
         foreach (var participant in cast.Participants)
         {
-            // Group heals may include regular and charmed pets. Keep the player-member
-            // set free of pet identities so an owner departure cannot leave a stale
-            // pet name eligible for outgoing group damage.
-            if (!IsConfirmedPet(participant, cast.Participants))
+            // A group heal can also reach an unbound charmed NPC. Only infer players
+            // from character-shaped names; e.g. "an elite dragoon" must not remain a
+            // friendly member in later fights just because it once received a heal.
+            if (participant.Length > 0 && participant.All(char.IsLetter) &&
+                !IsConfirmedPet(participant, cast.Participants))
             {
                 changed |= MarkMember(participant, healing.Timestamp);
             }

@@ -40,6 +40,7 @@ internal static partial class Program
             RunSection("SpellName", RunSpellNameTests);
             RunSection("LogParser", RunLogParserTests);
             RunSection("GroupEncounter", RunGroupAndEncounterTests);
+            RunSection("Group heal attribution", RunGroupHealingAttributionTests);
             RunSection("Encounter completion", RunEncounterCompletionTests);
             RunSection("BuffTracker", RunBuffTrackerTests);
             RunSection("SpellCatalog", RunSpellCatalogBardSongTests);
