@@ -176,12 +176,14 @@ public sealed class SessionEntryViewModel : ObservableObject
     private string _aaPointsRateText = "—/hr";
     private string _motesText = "0";
     private string _motesRateText = "—/hr";
+    private string _fragmentsText = "0";
+    private string _fragmentsRateText = "—/hr";
     private string _moneyText = "0c";
     private string _deathsText = "0";
     private string _durationText = "—";
     private bool _isLive;
     private bool _isExpanded;
-    private IReadOnlyList<MoteCountRow> _moteRows = [];
+    private IReadOnlyList<PotentialCountRow> _potentialRows = [];
     private SessionLootData _loot = new();
 
     public string Id { get; private set; } = string.Empty;
@@ -268,6 +270,18 @@ public sealed class SessionEntryViewModel : ObservableObject
         private set => SetProperty(ref _motesRateText, value);
     }
 
+    public string FragmentsText
+    {
+        get => _fragmentsText;
+        private set => SetProperty(ref _fragmentsText, value);
+    }
+
+    public string FragmentsRateText
+    {
+        get => _fragmentsRateText;
+        private set => SetProperty(ref _fragmentsRateText, value);
+    }
+
     public string MoneyText
     {
         get => _moneyText;
@@ -286,10 +300,10 @@ public sealed class SessionEntryViewModel : ObservableObject
         private set => SetProperty(ref _durationText, value);
     }
 
-    public IReadOnlyList<MoteCountRow> MoteRows
+    public IReadOnlyList<PotentialCountRow> PotentialRows
     {
-        get => _moteRows;
-        private set => SetProperty(ref _moteRows, value);
+        get => _potentialRows;
+        private set => SetProperty(ref _potentialRows, value);
     }
 
     public static SessionEntryViewModel FromRecord(SessionRecord record, bool isLive)
@@ -339,6 +353,10 @@ public sealed class SessionEntryViewModel : ObservableObject
         structural |= !string.Equals(MotesText, motesText, StringComparison.Ordinal);
         MotesText = motesText;
 
+        var fragmentsText = record.FragmentsLooted.ToString(CultureInfo.CurrentCulture);
+        structural |= !string.Equals(FragmentsText, fragmentsText, StringComparison.Ordinal);
+        FragmentsText = fragmentsText;
+
         var deathsText = record.Deaths.ToString(CultureInfo.CurrentCulture);
         structural |= !string.Equals(DeathsText, deathsText, StringComparison.Ordinal);
         DeathsText = deathsText;
@@ -349,15 +367,16 @@ public sealed class SessionEntryViewModel : ObservableObject
         LevelXpRateText = FormatPercentPerHour(record.LevelXpPercent, record, isLive);
         AaPointsRateText = FormatCountPerHour(record.AaPointsGained, record, isLive, prefix: "+");
         MotesRateText = FormatCountPerHour(record.MotesLooted, record, isLive);
+        FragmentsRateText = FormatCountPerHour(record.FragmentsLooted, record, isLive);
 
-        var moteRows = record.MotesByName
+        var potentialRows = record.MotesByName.Concat(record.FragmentsByName)
             .OrderByDescending(pair => pair.Value)
             .ThenBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
-            .Select(pair => new MoteCountRow(pair.Key, pair.Value))
+            .Select(pair => new PotentialCountRow(pair.Key, pair.Value))
             .ToArray();
-        if (!MoteRowsEqual(MoteRows, moteRows))
+        if (!PotentialRows.SequenceEqual(potentialRows))
         {
-            MoteRows = moteRows;
+            PotentialRows = potentialRows;
             structural = true;
         }
 
@@ -410,18 +429,7 @@ public sealed class SessionEntryViewModel : ObservableObject
         LevelXpRateText = FormatPercentPerHour(record.LevelXpPercent, record, isLive: true);
         AaPointsRateText = FormatCountPerHour(record.AaPointsGained, record, isLive: true, prefix: "+");
         MotesRateText = FormatCountPerHour(record.MotesLooted, record, isLive: true);
-    }
-
-    private static bool MoteRowsEqual(IReadOnlyList<MoteCountRow> left, IReadOnlyList<MoteCountRow> right)
-    {
-        if (left.Count != right.Count) return false;
-        for (var i = 0; i < left.Count; i++)
-        {
-            if (left[i].Count != right[i].Count ||
-                !left[i].Name.Equals(right[i].Name, StringComparison.OrdinalIgnoreCase))
-                return false;
-        }
-        return true;
+        FragmentsRateText = FormatCountPerHour(record.FragmentsLooted, record, isLive: true);
     }
 
     private static bool LootShapeEquals(SessionLootData left, SessionLootData right)
@@ -1008,4 +1016,4 @@ public sealed class WikiLootItemViewModel : ObservableObject
     }
 }
 
-public sealed record MoteCountRow(string Name, int Count);
+public sealed record PotentialCountRow(string Name, int Count);

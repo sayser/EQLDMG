@@ -47,6 +47,7 @@ internal static partial class Program
             RunSection("Spell icons", RunSpellIconTests);
             RunSection("SmartTiming", RunSmartTimingTests);
             RunSection("SessionLoot", RunSessionAndLootTests);
+            RunSection("Session motes and fragments", RunPotentialSessionTests);
             RunSection("LatestKill", RunLatestKillVsHistoryTests);
             RunSection("QuestSkyStore", RunQuestSkyStoreTests);
             RunSection("SkyCatalog", RunSkyCatalogParserTests);

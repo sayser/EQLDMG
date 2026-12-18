@@ -22,6 +22,7 @@ LIVE ENCOUNTER TRACKING
 - Shows recast bars from "You begin casting" using the recast column in spells_us.txt.
 - Raid Tracker groups Classic and Kunark bosses, records D0–D4 clears from the character log, and shows the weekly bonus-loot reset separately from estimated boss loot replay windows.
 - Enable Mote/Fragment Tracking under Settings → Alerts & Voice to announce matching live loot lines with a voice of your choice.
+- Session Details counts Motes and Fragments separately, including stacked pickups from reward chests. Use **Populate session from last 3h of log** to recalculate recent loot from the log.
 - Items searches the live EQ Legends Wiki. Quest Tracker uses a cached quest-title list for suggestions, refreshes it when stale at startup or through **Refresh list**, and opens full quest titles live even before they appear in the cache. Both tabs only show details the wiki provides.
 - Item and spell previews go to +11. Rank XI spells keep rank X mana/endurance costs. Gear uses the wiki's +11 stat page if available; otherwise regular stats are estimated, and you can enter exact Amplification heroic bonuses from the in-game tooltip for the current session.
 - Loot rows name Plane of Sky quests and opened quest pages that use the item.

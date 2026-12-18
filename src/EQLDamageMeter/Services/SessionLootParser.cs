@@ -63,35 +63,8 @@ public static partial class SessionLootParser
         }
     }
 
-    public static bool TryReadLootedItemName(string message, out string itemName)
-    {
-        itemName = string.Empty;
-        if (TryReadSold(message, out var soldItem, out _, out _, out _))
-        {
-            itemName = soldItem;
-            return true;
-        }
-
-        if (TryReadStored(message, out var storedItem, out _, out _))
-        {
-            itemName = storedItem;
-            return true;
-        }
-
-        if (TryReadMerged(message, out var mergedItem, out _, out _))
-        {
-            itemName = mergedItem;
-            return true;
-        }
-
-        if (TryReadKept(message, out var keptItem, out _, out _))
-        {
-            itemName = keptItem;
-            return true;
-        }
-
-        return false;
-    }
+    public static bool TryReadLootedItemName(string message, out string itemName) =>
+        TryReadLootEvent(message, out itemName, out _, out _);
 
     public static bool TryReadLootEvent(string message, out string itemName, out string disposition, out int count)
     {
@@ -191,6 +164,19 @@ public static partial class SessionLootParser
 
         AddOrStackItem(kill.Items, itemName, disposition, count, valueCopper, note);
         AddOrStackItem(mob.Items, itemName, disposition, count, valueCopper, note);
+        if (PotentialNameRegex().Match(itemName) is { Success: true } potential)
+        {
+            if (potential.Groups["mote"].Success)
+            {
+                session.MotesLooted += count;
+                session.MotesByName[itemName] = session.MotesByName.GetValueOrDefault(itemName) + count;
+            }
+            else
+            {
+                session.FragmentsLooted += count;
+                session.FragmentsByName[itemName] = session.FragmentsByName.GetValueOrDefault(itemName) + count;
+            }
+        }
         return true;
     }
 
@@ -325,10 +311,7 @@ public static partial class SessionLootParser
         count = 1;
         value = 0;
         var match = SoldRegex().Match(message);
-        if (!match.Success) return false;
-        count = match.Groups["count"].Success
-            ? int.Parse(match.Groups["count"].Value, CultureInfo.InvariantCulture)
-            : 1;
+        if (!match.Success || !TryReadQuantity(match, out count)) return false;
         item = CleanItemName(match.Groups["item"].Value);
         mob = CleanMobName(match.Groups["mob"].Value);
         value = ParseCoinText(match.Groups["price"].Value);
@@ -340,10 +323,7 @@ public static partial class SessionLootParser
         item = mob = string.Empty;
         count = 1;
         var match = StoredRegex().Match(message);
-        if (!match.Success) return false;
-        count = match.Groups["count"].Success
-            ? int.Parse(match.Groups["count"].Value, CultureInfo.InvariantCulture)
-            : 1;
+        if (!match.Success || !TryReadQuantity(match, out count)) return false;
         item = CleanItemName(match.Groups["item"].Value);
         mob = CleanMobName(match.Groups["mob"].Value);
         return item.Length > 0 && mob.Length > 0;
@@ -367,28 +347,31 @@ public static partial class SessionLootParser
         var bracket = BracketKeptRegex().Match(message);
         if (bracket.Success)
         {
-            count = bracket.Groups["count"].Success
-                ? int.Parse(bracket.Groups["count"].Value, CultureInfo.InvariantCulture)
-                : 1;
+            if (!TryReadQuantity(bracket, out count)) return false;
             item = CleanItemName(bracket.Groups["item"].Value);
             mob = CleanMobName(bracket.Groups["mob"].Value);
             return item.Length > 0 && mob.Length > 0;
         }
 
         // Avoid matching sold/stored/merged lines that share the same prefix.
-        if (message.Contains(" and sold it ", StringComparison.Ordinal) ||
-            message.Contains(" and stored it ", StringComparison.Ordinal) ||
-            message.Contains(" to create ", StringComparison.Ordinal))
+        if (message.Contains(" and sold it ", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains(" and stored it ", StringComparison.OrdinalIgnoreCase) ||
+            message.Contains(" to create ", StringComparison.OrdinalIgnoreCase))
             return false;
 
         var plain = PlainKeptRegex().Match(message);
-        if (!plain.Success) return false;
-        count = plain.Groups["count"].Success
-            ? int.Parse(plain.Groups["count"].Value, CultureInfo.InvariantCulture)
-            : 1;
+        if (!plain.Success || !TryReadQuantity(plain, out count)) return false;
         item = CleanItemName(plain.Groups["item"].Value);
         mob = CleanMobName(plain.Groups["mob"].Value);
         return item.Length > 0 && mob.Length > 0;
+    }
+
+    private static bool TryReadQuantity(Match match, out int count)
+    {
+        count = 1;
+        var quantity = match.Groups["count"];
+        return !quantity.Success ||
+               (int.TryParse(quantity.ValueSpan, NumberStyles.None, CultureInfo.InvariantCulture, out count) && count > 0);
     }
 
     private static bool TryReadCoin(string message, out long copper)
@@ -450,25 +433,32 @@ public static partial class SessionLootParser
         return total;
     }
 
-    [GeneratedRegex(@"^You looted (?:(?<count>\d+) )?(?:an? )?(?<item>.+?) from (?<mob>.+?)(?:'s)? corpse and sold it for (?<price>.+?)\.?$",
-        RegexOptions.CultureInvariant)]
+    private const string LootSource = @"(?:(?<mob>.+?)(?:'s)? corpse|(?<mob>(?:Reward )?Chest))";
+    private const string LootItem = @"(?:(?<count>\d+) )?(?:an? )?(?<item>.+?) from ";
+
+    [GeneratedRegex(@"^You looted " + LootItem + LootSource + @" and sold it for (?<price>.+?)\.?$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SoldRegex();
 
-    [GeneratedRegex(@"^You looted (?:(?<count>\d+) )?(?:an? )?(?<item>.+?) from (?<mob>.+?)(?:'s)? corpse and stored it in your currency\.?$",
-        RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^You looted " + LootItem + LootSource + @" and stored it in your currency\.?$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex StoredRegex();
 
     [GeneratedRegex(@"^You looted (?:an? )?(?<item>.+?) from (?<mob>.+?)(?:'s)? corpse to create (?<created>.+)$",
         RegexOptions.CultureInvariant)]
     private static partial Regex MergedRegex();
 
-    [GeneratedRegex(@"^--You have looted (?:(?<count>\d+) )?(?:an? )?(?<item>.+?) from (?<mob>.+?)(?:'s)? corpse\.--$",
-        RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^--You have looted " + LootItem + LootSource + @"\s*\.--$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex BracketKeptRegex();
 
-    [GeneratedRegex(@"^You looted (?:(?<count>\d+) )?(?:an? )?(?<item>.+?) from (?<mob>.+?)(?:'s)? corpse\.?$",
-        RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^You (?:have )?looted " + LootItem + LootSource + @"\s*\.?$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PlainKeptRegex();
+
+    [GeneratedRegex(@"^(?:(?<mote>Mote)|Fragment) of(?: [A-Za-z]+)* Potential$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PotentialNameRegex();
 
     [GeneratedRegex(@"^You receive (?<coin>.+?) from the corpse\.?$", RegexOptions.CultureInvariant)]
     private static partial Regex CoinRegex();

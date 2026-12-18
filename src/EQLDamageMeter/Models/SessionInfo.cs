@@ -18,8 +18,11 @@ public sealed class SessionRecord
     public int? EndLevel { get; set; }
     public int AaPointsGained { get; set; }
     public int MotesLooted { get; set; }
+    public int FragmentsLooted { get; set; }
     public int Deaths { get; set; }
     public Dictionary<string, int> MotesByName { get; set; } =
+        new(StringComparer.OrdinalIgnoreCase);
+    public Dictionary<string, int> FragmentsByName { get; set; } =
         new(StringComparer.OrdinalIgnoreCase);
     public SessionLootData Loot { get; set; } = new();
 }

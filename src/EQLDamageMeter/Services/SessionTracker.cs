@@ -5,7 +5,7 @@ using EQLDamageMeter.Models;
 namespace EQLDamageMeter.Services;
 
 /// <summary>
-/// Accumulates per-app-session leveling, AA, and mote loot stats from live log lines.
+/// Accumulates per-app-session leveling, AA, and loot stats from log lines.
 /// </summary>
 public sealed partial class SessionTracker
 {
@@ -68,14 +68,6 @@ public sealed partial class SessionTracker
             changed = true;
         }
 
-        if (TryReadMoteLoot(message, out var moteName))
-        {
-            _current.MotesLooted++;
-            _current.MotesByName.TryGetValue(moteName, out var count);
-            _current.MotesByName[moteName] = count + 1;
-            changed = true;
-        }
-
         if (IsLocalPlayerDeath(message))
         {
             _current.Deaths++;
@@ -107,8 +99,10 @@ public sealed partial class SessionTracker
         EndLevel = source.EndLevel,
         AaPointsGained = source.AaPointsGained,
         MotesLooted = source.MotesLooted,
+        FragmentsLooted = source.FragmentsLooted,
         Deaths = source.Deaths,
         MotesByName = new Dictionary<string, int>(source.MotesByName, StringComparer.OrdinalIgnoreCase),
+        FragmentsByName = new Dictionary<string, int>(source.FragmentsByName, StringComparer.OrdinalIgnoreCase),
         Loot = SessionLootParser.Clone(source.Loot)
     };
 
@@ -144,27 +138,6 @@ public sealed partial class SessionTracker
         return false;
     }
 
-    private static bool TryReadMoteLoot(string message, out string moteName)
-    {
-        moteName = string.Empty;
-        var match = MoteLootRegex().Match(message);
-        if (match.Success)
-        {
-            moteName = match.Groups[1].Value.Trim();
-            return moteName.Length > 0;
-        }
-
-        // Auto-store / sold / plain kept lines (no -- brackets).
-        if (SessionLootParser.TryReadLootedItemName(message, out var itemName) &&
-            MoteNameRegex().IsMatch(itemName))
-        {
-            moteName = itemName;
-            return true;
-        }
-
-        return false;
-    }
-
     private static bool IsLocalPlayerDeath(string message) => LocalDeathRegex().IsMatch(message);
 
     [GeneratedRegex(@"^You gain(?:ed)? (?:party |raid )?experience(?: \(with a (?:bonus|penalty)\))?!\s*\((\d+(?:\.\d+)?)%\)",
@@ -179,12 +152,6 @@ public sealed partial class SessionTracker
 
     [GeneratedRegex(@"^You have gained an ability point!", RegexOptions.CultureInvariant)]
     private static partial Regex AbilityPointSingularRegex();
-
-    [GeneratedRegex(@"^--You have looted a (Mote of .+? Potential) from .+--$", RegexOptions.CultureInvariant)]
-    private static partial Regex MoteLootRegex();
-
-    [GeneratedRegex(@"^Mote of .+ Potential$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex MoteNameRegex();
 
     [GeneratedRegex(@"^(?:You died\.|You have been slain by .+?!)$", RegexOptions.CultureInvariant)]
     private static partial Regex LocalDeathRegex();

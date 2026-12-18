@@ -1,8 +1,6 @@
-using System.Text.RegularExpressions;
-
 namespace EQLDamageMeter.Services;
 
-public sealed partial class PotentialDropAlerts
+public sealed class PotentialDropAlerts
 {
     private static readonly Dictionary<string, string> Names = new[]
     {
@@ -45,18 +43,9 @@ public sealed partial class PotentialDropAlerts
             !message.StartsWith("You looted ", StringComparison.OrdinalIgnoreCase) &&
             !message.StartsWith("You have looted ", StringComparison.OrdinalIgnoreCase)) return false;
         if (!message.Contains("Potential", StringComparison.OrdinalIgnoreCase)) return false;
-        if (!SessionLootParser.TryReadLootedItemName(message, out var item))
-        {
-            var match = ChestLoot().Match(message);
-            if (!match.Success) return false;
-            item = match.Groups["item"].Value;
-        }
+        if (!SessionLootParser.TryReadLootedItemName(message, out var item)) return false;
         if (!Names.TryGetValue(item, out var canonical)) return false;
         name = canonical;
         return true;
     }
-
-    [GeneratedRegex(@"^(?:(?:--)?You have looted (?:\d+ )?(?:an? )?(?<item>.+?) from (?:Reward )?Chest\s*\.(?:--)?|You looted (?:\d+ )?(?:an? )?(?<item>.+?) from (?:Reward )?Chest and stored it in your currency\.?)$",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex ChestLoot();
 }
