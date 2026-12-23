@@ -74,10 +74,10 @@ GROUPS, PETS, AND CHARM
 
 - Detects solo and group state from group-related log messages.
 - Tracks known group members and their combat contributions.
-- Recognizes conventionally named owned pets and maps their damage to their owner.
+- Tracks multiple pets per owner at once and uses pet names and log messages to assign their damage.
 - Correlates charm casts with successful "has been charmed" messages.
 - Handles failed or resisted charm attempts without assigning ownership.
-- Removes or replaces controlled-pet ownership when charm wears off, the owner leaves, or another charm succeeds.
+- Replaces a previous charm without dropping the owner's summoned pets.
 - Preserves valid local charm state across solo and group transitions.
 - Keeps damage dealt during a valid charm period attributed to the controlling player after charm breaks.
 - Shows pets as separate ranked combatants or combines pet damage into the owner's DPS row.

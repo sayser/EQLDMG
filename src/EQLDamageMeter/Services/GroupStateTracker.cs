@@ -75,7 +75,7 @@ public sealed class GroupStateTracker(string localPlayerName)
         @"^(?<pet>.+?) told you, '(?:Attacking .+|I am unable to wake .+?,) Master\.'$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex PetMasterSay = new(
-        @"^(?<pet>.+?) says, '(?:Now (?:greater )?holding,? Master\..*|I beg forgiveness, Master\.  That is not a legal target\.|As you wish, oh great one\.)'",
+        @"^(?<pet>.+?) says, '(?:Now (?:greater )?holding,? Master\..*|Changing position, Master\.|I beg forgiveness, Master\.  That is not a legal target\.|As you wish, oh great one\.)'",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex LocalSpellTakenHold = new(
         @"^Your (?<ability>.+?) spell has taken hold on (?<name>.+?)\.$",
@@ -407,8 +407,10 @@ public sealed class GroupStateTracker(string localPlayerName)
                 // casts instead of dropping every pending owner on the first success.
                 var cast = _pendingCharmCasts[0];
                 var pet = charmed.Groups["name"].Value;
+                // A new charm replaces the caster's previous charm, not their summoned pets.
                 foreach (var previousPet in _controlledPetOwners
-                             .Where(item => item.Value.Equals(cast.Caster, StringComparison.OrdinalIgnoreCase))
+                             .Where(item => item.Value.Equals(cast.Caster, StringComparison.OrdinalIgnoreCase) &&
+                                            !_companionPets.Contains(item.Key))
                              .Select(item => item.Key).ToArray())
                 {
                     RemoveControlledPet(previousPet);
@@ -621,14 +623,8 @@ public sealed class GroupStateTracker(string localPlayerName)
             return null;
         }
 
-        foreach (var previousPet in _controlledPetOwners
-                     .Where(item => item.Value.Equals(owner, StringComparison.OrdinalIgnoreCase) &&
-                                    _companionPets.Contains(item.Key))
-                     .Select(item => item.Key).ToArray())
-        {
-            RemoveControlledPet(previousPet);
-        }
-
+        // Several pets can answer the same command. A new binding gives no evidence that
+        // another pet is gone; keep each binding until its own removal or an owner reset.
         _controlledPetOwners[pet] = owner;
         _controlledPetSince[pet] = timestamp;
         _petOwnerHistory[pet] = owner;
