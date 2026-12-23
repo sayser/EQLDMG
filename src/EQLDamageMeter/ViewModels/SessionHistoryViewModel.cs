@@ -467,15 +467,19 @@ public sealed class SessionEntryViewModel : ObservableObject
     private static string FormatSubtitle(SessionRecord record, bool isLive)
     {
         var start = record.StartedAt.ToLocalTime();
-        if (isLive || record.EndedAt is null)
+        if (isLive)
             return $"Started {start.ToString("t", CultureInfo.CurrentCulture)} · {FormatDuration(record, isLive)}";
 
-        var end = record.EndedAt.Value.ToLocalTime();
-        return $"{start.ToString("t", CultureInfo.CurrentCulture)} – {end.ToString("t", CultureInfo.CurrentCulture)} · {FormatDuration(record, false)}";
+        if (record.EndedAt is { } end)
+            return $"{start.ToString("t", CultureInfo.CurrentCulture)} – {end.ToLocalTime().ToString("t", CultureInfo.CurrentCulture)} · {FormatDuration(record, false)}";
+        if (record.LastSavedAt is { } checkpoint)
+            return $"Last saved {checkpoint.ToLocalTime().ToString("t", CultureInfo.CurrentCulture)} · {FormatDuration(record, false)}";
+        return "End time unavailable";
     }
 
     private static string FormatDuration(SessionRecord record, bool isLive)
     {
+        if (!isLive && record.EndedAt is null && record.LastSavedAt is null) return "—";
         var span = GetElapsed(record, isLive);
         if (span.TotalHours >= 1)
             return $"{(int)span.TotalHours}h {span.Minutes}m";
@@ -486,8 +490,9 @@ public sealed class SessionEntryViewModel : ObservableObject
 
     private static TimeSpan GetElapsed(SessionRecord record, bool isLive)
     {
-        var end = isLive || record.EndedAt is null ? DateTime.Now : record.EndedAt.Value;
-        var span = end - record.StartedAt;
+        var end = isLive ? DateTime.UtcNow : record.EndedAt ?? record.LastSavedAt;
+        if (end is not { } timestamp) return TimeSpan.Zero;
+        var span = timestamp.ToUniversalTime() - record.StartedAt.ToUniversalTime();
         return span < TimeSpan.Zero ? TimeSpan.Zero : span;
     }
 

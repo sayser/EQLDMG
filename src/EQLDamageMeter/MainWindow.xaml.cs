@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
@@ -22,6 +23,8 @@ public partial class MainWindow : Window, IAsyncDisposable
     private MouseHighlightSettings _mouseHighlightSettings = AppSettingsStore.TryLoadMouseHighlight();
     private bool _startupUpdateChecked;
     private bool _disposed;
+    private bool _closing;
+    private bool _allowClose;
     private readonly DispatcherTimer _manualTimerTick;
     private readonly Stopwatch _manualStopwatch = new();
     private bool _manualTimerRunning;
@@ -42,10 +45,27 @@ public partial class MainWindow : Window, IAsyncDisposable
         DpsParserButton.Checked += (_, _) => SyncUiFlagsToViewModel();
         SpellTrackerButton.Checked += (_, _) => SyncUiFlagsToViewModel();
         Loaded += MainWindow_Loaded;
-        Closed += async (_, _) =>
+        Closing += MainWindow_Closing;
+    }
+
+    private async void MainWindow_Closing(object? sender, CancelEventArgs e)
+    {
+        if (_allowClose) return;
+        // Keep the dispatcher running until the session's last write has completed.
+        e.Cancel = true;
+        if (_closing) return;
+        _closing = true;
+        IsEnabled = false;
+        await Task.Yield(); // Let the original Closing event unwind before calling Close again.
+        try
         {
             await DisposeAsync();
-        };
+        }
+        finally
+        {
+            _allowClose = true;
+            Close();
+        }
     }
 
     private void ApplyOverlayLock(string key, bool locked)

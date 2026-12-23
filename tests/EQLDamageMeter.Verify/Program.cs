@@ -49,6 +49,7 @@ internal static partial class Program
             RunSection("SmartTiming", RunSmartTimingTests);
             RunSection("SessionLoot", RunSessionAndLootTests);
             RunSection("Session motes and fragments", RunPotentialSessionTests);
+            RunSection("Session history persistence", RunSessionHistoryTests);
             RunSection("LatestKill", RunLatestKillVsHistoryTests);
             RunSection("QuestSkyStore", RunQuestSkyStoreTests);
             RunSection("SkyCatalog", RunSkyCatalogParserTests);

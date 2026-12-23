@@ -1984,7 +1984,7 @@
                         </Grid.RowDefinitions>
                         <StackPanel Margin="0,0,0,10">
                             <TextBlock Text="SESSIONS" Style="{StaticResource SectionLabel}" />
-                            <TextBlock Text="Current session tracks until EQDM closes" Foreground="#66879D"
+                            <TextBlock Text="One session per EQDM launch, newest first" Foreground="#66879D"
                                        FontSize="10" Margin="0,4,0,0" />
                         </StackPanel>
                         <ListBox Grid.Row="1" ItemsSource="{Binding SessionHistory.Sessions}"
@@ -2209,14 +2209,14 @@
                                         </ListBox.ItemContainerStyle>
                                         <ListBox.ItemTemplate>
                                             <DataTemplate>
-                                                <Grid Margin="2,0">
+                                                <Grid Margin="2,0,18,0">
                                                     <Grid.ColumnDefinitions>
                                                         <ColumnDefinition Width="*" />
                                                         <ColumnDefinition Width="Auto" />
                                                     </Grid.ColumnDefinitions>
                                                     <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
-                                                    <TextBlock Grid.Column="1" Text="{Binding Count}" FontWeight="SemiBold"
-                                                               Foreground="#A98BFF" Margin="12,0,0,0" />
+                                                    <TextBlock Grid.Column="1" Text="{Binding Count, StringFormat=N0}" FontWeight="Bold"
+                                                               Foreground="#E3D8FF" FontSize="13" Margin="12,0,0,0" />
                                                 </Grid>
                                             </DataTemplate>
                                         </ListBox.ItemTemplate>

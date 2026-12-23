@@ -18,7 +18,7 @@ public sealed partial class SessionTracker
         SessionLootParser.ResetRuntime();
         _current = new SessionRecord
         {
-            Id = startedAt.ToUniversalTime().ToString("o", CultureInfo.InvariantCulture),
+            Id = Guid.NewGuid().ToString("N"),
             StartedAt = startedAt,
             EndedAt = null,
             Character = character,
@@ -91,6 +91,7 @@ public sealed partial class SessionTracker
         Id = source.Id,
         StartedAt = source.StartedAt,
         EndedAt = source.EndedAt,
+        LastSavedAt = source.LastSavedAt,
         Character = source.Character,
         Server = source.Server,
         LevelXpPercent = source.LevelXpPercent,

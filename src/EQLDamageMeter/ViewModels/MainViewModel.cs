@@ -36,9 +36,11 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
     private readonly BuffTracker _buffTracker = new();
     private readonly BuffAlertService _buffAlertService = new();
     private readonly SemaphoreSlim _buffTimingGate = new(1, 1);
+    private readonly SessionInfoStore _sessionStore = new();
     private readonly SessionTracker _sessionTracker = new();
     private readonly List<SessionRecord> _sessionHistory = [];
-    private DateTime _lastSessionPersistUtc = DateTime.MinValue;
+    private Task _sessionCheckpoint = Task.CompletedTask;
+    private DateTime _lastSessionSaveAttemptUtc = DateTime.MinValue;
     private bool _sessionDirty;
     private bool _sessionUiDirty;
     private DateTime? _lastLogTimestamp;
@@ -115,6 +117,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     public MainViewModel()
     {
+        var launchedAt = DateTime.Now;
         _dispatcher = Application.Current.Dispatcher;
         _refreshTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(400), DispatcherPriority.Background,
             (_, _) => OnRefreshTimer(), _dispatcher);
@@ -139,13 +142,12 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         BuffRulesView = CollectionViewSource.GetDefaultView(BuffRules);
         BuffRulesView.Filter = FilterBuffRule;
         ApplyBuffConfiguration();
-        _sessionHistory.AddRange(SessionInfoStore.TryLoadSessions()
-            .Where(item => item.EndedAt.HasValue)
-            .Where(item => !SessionLogBackfill.IsBackfillId(item.Id))
-            .OrderByDescending(item => item.StartedAt));
-        SessionHistory.LoadHistory(_sessionHistory, current: null);
+        _sessionHistory.AddRange(_sessionStore.TryLoadSessions());
+        _sessionTracker.StartSession(string.Empty, string.Empty, launchedAt);
+        SessionHistory.LoadHistory(_sessionHistory, _sessionTracker.CreateSnapshot());
         QuestTracker.Initialize();
         SkyTracker.Initialize();
+        ScheduleSessionCheckpoint(force: true);
     }
 
     public ObservableCollection<CombatantViewModel> Combatants { get; } = [];
@@ -723,7 +725,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _activeLogPath = path;
         CharacterName = identity.Character;
         ServerName = identity.Server;
-        EnsurePlaySession(identity.Character, identity.Server);
+        UpdateSessionIdentity(identity.Character, identity.Server);
         var parser = new LogLineParser(identity.Character);
         var group = new GroupStateTracker(identity.Character);
         _parser = parser;
@@ -833,7 +835,6 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         if (built is null) return;
         _sessionHistory.RemoveAll(item => string.Equals(item.Id, built.Id, StringComparison.Ordinal));
         _sessionHistory.Insert(0, built);
-        _sessionDirty = true;
 
         // Reload the full session list (live + history). UpsertCurrent alone leaves a
         // newly inserted backfill invisible until the next LoadHistory.
@@ -846,8 +847,6 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             backfillEntry.IsExpanded = true;
             SessionHistory.SelectedSession = backfillEntry;
         }
-
-        PersistSessionHistoryIfNeeded(force: true);
     }
 
     private async Task ParseAndQueueAsync(string line, LogLineParser parser, int generation,
@@ -1207,7 +1206,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         DotSpellTracker.Tick(now, refreshRuleUi, IsDotOverlayOpen);
         ControlSpellTracker.Tick(now, refreshRuleUi, IsControlOverlayOpen);
         HostileSpellTracker.Tick(now, refreshRuleUi, IsHostileOverlayOpen);
-        if (_sessionUiDirty || _sessionDirty)
+        if (_sessionUiDirty)
         {
             RefreshSessionHistoryUi();
             _sessionUiDirty = false;
@@ -1220,7 +1219,7 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
             _lastSessionUiRefreshUtc = now;
         }
 
-        PersistSessionHistoryIfNeeded(force: false);
+        ScheduleSessionCheckpoint();
         if (_group is not null)
         {
             _group.RefreshCompanionHint(now);
@@ -1230,9 +1229,8 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
 
     private void RefreshSessionHistoryDuration()
     {
-        var current = _sessionTracker.CreateSnapshot();
-        if (current is null) return;
-        SessionHistory.UpdateCurrentDuration(current);
+        if (_sessionTracker.Current is { } current)
+            SessionHistory.UpdateCurrentDuration(current);
     }
 
     private bool FilterBuffRule(object item)
@@ -1888,10 +1886,19 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         _refreshTimer.Stop();
         RaidTracker.StopAndFlush();
         Reincarnation.StopAndFlush();
-        Interlocked.Increment(ref _parseGeneration);
-        ClearParsedLines();
-        EndPlaySession();
-        await PersistSessionHistoryAsync(force: true);
+        var generation = Interlocked.Increment(ref _parseGeneration) - 1;
+        // The dashboard no longer needs pending combat events, but keep session
+        // data already queued for the monitored log before closing.
+        while (_parsedLines.TryDequeue(out var queued))
+        {
+            _parsedQueueSlots.Release();
+            if (queued.Generation == generation && !queued.BoundaryContextOnly)
+                _sessionTracker.Observe(queued.Parsed.Timestamp, queued.Parsed.Message);
+        }
+        var finished = _sessionTracker.EndSession(DateTime.Now);
+        await _sessionCheckpoint;
+        if (finished is not null)
+            await _sessionStore.TrySaveSessionAsync(finished);
         _lifetimeCancellation.Cancel();
         await _loadGate.WaitAsync();
         try
@@ -1906,86 +1913,40 @@ public sealed class MainViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    private void EnsurePlaySession(string character, string server)
+    private void UpdateSessionIdentity(string character, string server)
     {
-        if (_sessionTracker.Current is null)
-        {
-            _sessionTracker.StartSession(character, server, DateTime.Now);
-            _sessionDirty = true;
-            RefreshSessionHistoryUi();
-            PersistSessionHistoryIfNeeded(force: true);
-            return;
-        }
+        if (_sessionTracker.Current is not { } current ||
+            (current.Character == character && current.Server == server)) return;
 
         _sessionTracker.UpdateIdentity(character, server);
-        RefreshSessionHistoryUi();
-    }
-
-    private void EndPlaySession()
-    {
-        var finished = _sessionTracker.EndSession(DateTime.Now);
-        if (finished is null) return;
-        _sessionHistory.RemoveAll(item =>
-            string.Equals(item.Id, finished.Id, StringComparison.Ordinal));
-        _sessionHistory.Insert(0, finished);
         _sessionDirty = true;
-        SessionHistory.LoadHistory(_sessionHistory, current: null);
+        RefreshSessionHistoryUi();
     }
 
     private void RefreshSessionHistoryUi()
     {
-        var current = _sessionTracker.CreateSnapshot();
-        if (current is null)
-        {
-            SessionHistory.LoadHistory(_sessionHistory, current: null);
-            return;
-        }
-
-        SessionHistory.UpsertCurrent(current);
-    }
-
-    private void PersistSessionHistoryIfNeeded(bool force)
-    {
-        if (!_sessionDirty && !force) return;
-        var elapsed = DateTime.UtcNow - _lastSessionPersistUtc;
-        if (!force && elapsed < TimeSpan.FromSeconds(5)) return;
-        _ = PersistSessionHistoryAsync(force);
-    }
-
-    private async Task PersistSessionHistoryAsync(bool force)
-    {
-        if (!_sessionDirty && !force) return;
-        var records = BuildPersistableSessions();
-        try
-        {
-            var saved = await SessionInfoStore.TrySaveSessionsAsync(records, CancellationToken.None);
-            if (!saved)
-            {
-                // Keep dirty so a later flush can retry instead of silently dropping data.
-                return;
-            }
-
-            _sessionDirty = false;
-            _lastSessionPersistUtc = DateTime.UtcNow;
-        }
-        catch (OperationCanceledException)
-        {
-            // Final flush uses CancellationToken.None; ignore unexpected cancels.
-        }
-    }
-
-    private List<SessionRecord> BuildPersistableSessions()
-    {
-        var records = _sessionHistory
-            .Where(item => !SessionLogBackfill.IsBackfillId(item.Id))
-            .Select(SessionTracker.Clone)
-            .ToList();
         if (_sessionTracker.CreateSnapshot() is { } current)
-        {
-            records.RemoveAll(item => string.Equals(item.Id, current.Id, StringComparison.Ordinal));
-            records.Insert(0, current);
-        }
+            SessionHistory.UpsertCurrent(current);
+    }
 
-        return records;
+    private void ScheduleSessionCheckpoint(bool force = false)
+    {
+        if (_disposed || !_sessionCheckpoint.IsCompleted) return;
+        var now = DateTime.UtcNow;
+        // Record idle time, too, so a force-closed session has a usable last-seen time.
+        var interval = TimeSpan.FromSeconds(_sessionDirty ? 5 : 60);
+        if (!force && now - _lastSessionSaveAttemptUtc < interval) return;
+        if (_sessionTracker.CreateSnapshot() is not { } snapshot) return;
+
+        snapshot.LastSavedAt = now;
+        _lastSessionSaveAttemptUtc = now;
+        _sessionDirty = false; // New log events can mark it dirty again during the write.
+        _sessionCheckpoint = SaveSessionCheckpointAsync(snapshot);
+    }
+
+    private async Task SaveSessionCheckpointAsync(SessionRecord snapshot)
+    {
+        if (!await _sessionStore.TrySaveSessionAsync(snapshot))
+            _sessionDirty = true;
     }
 }

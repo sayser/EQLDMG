@@ -10,6 +10,7 @@ public sealed class SessionRecord
     public string Id { get; set; } = string.Empty;
     public DateTime StartedAt { get; set; }
     public DateTime? EndedAt { get; set; }
+    public DateTime? LastSavedAt { get; set; }
     public string Character { get; set; } = string.Empty;
     public string Server { get; set; } = string.Empty;
     public double LevelXpPercent { get; set; }
